@@ -39,6 +39,10 @@ pub struct Button<'a>(Content<'a>);
 
 enum Content<'a> {
     Caption(&'a str),
+    SelectableCaption {
+        caption: &'a str,
+        selected: bool,
+    },
     WideIcon(&'a str),
     IconCaption {
         icon: &'a str,
@@ -53,6 +57,12 @@ impl<'a> Button<'a> {
     /// Create a button from a sanitized single-line text label or icon.
     pub fn new(label: &'a str) -> Self {
         Self(Content::Caption(label))
+    }
+
+    /// Create a choice button whose mark stays visible in both skins, even at one cell.
+    /// Selection does not affect the preferred width or depend on the face's style.
+    pub fn selectable(caption: &'a str, selected: bool) -> Self {
+        Self(Content::SelectableCaption { caption, selected })
     }
 
     /// Create a button with a single icon that needs two cells even if its Unicode width is one.
@@ -90,14 +100,20 @@ impl<'a> Button<'a> {
                 ..
             } => text_width(caption),
             Content::WideIcon(icon) => text_width(icon).max(2),
-            Content::IconCaption { caption, .. } => {
+            Content::SelectableCaption { caption, .. } | Content::IconCaption { caption, .. } => {
                 text_width(caption).saturating_add(usize::from(ICON_CAPTION_INSET))
             }
         }
     }
 
-    fn fitted(&self, budget: u16, graphical: bool) -> (Option<&str>, &str, u16) {
+    fn fitted(&self, budget: u16, graphical: bool) -> (Option<(&str, u16)>, &str, u16) {
         match self.0 {
+            Content::SelectableCaption { caption, selected } => {
+                let mark = if selected { "●" } else { "○" };
+                let (label, used) = caption_prefix(caption, budget - 1);
+                let inset = 1 + u16::from(used > 0 && used < budget - 1);
+                (Some((mark, inset)), label, used + inset)
+            }
             Content::WideIcon(icon) => {
                 let width = text_width(icon).max(2);
                 if width <= usize::from(budget) {
@@ -116,7 +132,11 @@ impl<'a> Button<'a> {
             {
                 let (label, used) = caption_prefix(caption, budget);
                 if label.len() == caption.len() && used <= budget - ICON_CAPTION_INSET {
-                    (Some(icon), label, used + ICON_CAPTION_INSET)
+                    (
+                        Some((icon, ICON_CAPTION_INSET)),
+                        label,
+                        used + ICON_CAPTION_INSET,
+                    )
                 } else {
                     (None, label, used)
                 }
@@ -134,7 +154,7 @@ impl<'a> Button<'a> {
     }
 
     /// Paint one reserved row. Use a graphical face only when it was placed.
-    /// Bounds below three cells omit the brackets; wider bounds reserve both side cells.
+    /// Bounds below three cells omit the brackets (below four for selectable buttons).
     /// A wide icon is omitted if its full slot doesn't fit.
     /// The cursor stays unchanged.
     pub fn paint(&self, frame: &mut Frame, rect: Rect, ink: &Style, state: State, graphical: bool) {
@@ -177,7 +197,8 @@ impl<'a> Button<'a> {
         let background = cell.style.background;
         let background_source = cell.style.background_source;
         clear(frame, rect);
-        let framed = rect.width >= 3;
+        let selectable = matches!(self.0, Content::SelectableCaption { .. });
+        let framed = rect.width >= if selectable { 4 } else { 3 };
         let inline_icon = graphical
             && matches!(
                 self.0,
@@ -206,9 +227,9 @@ impl<'a> Button<'a> {
             text(frame, left, rect.y, "[", false);
             text(frame, right, rect.y, "]", false);
         }
-        let caption_start = if let Some(icon) = icon {
+        let caption_start = if let Some((icon, inset)) = icon {
             text(frame, start, rect.y, icon, false);
-            start + ICON_CAPTION_INSET
+            start + inset
         } else {
             start
         };
@@ -557,11 +578,11 @@ impl Materials {
         } else {
             self.enabled[state as usize]
         };
-        place_row_face(graphics, frame, rect, style, base)
+        rect.height == 1 && place_control_face(graphics, frame, rect, style, base)
     }
 }
 
-pub(crate) fn place_row_face(
+pub(crate) fn place_control_face(
     graphics: &SvgGraphics,
     frame: &mut Frame,
     rect: Rect,
@@ -571,7 +592,7 @@ pub(crate) fn place_row_face(
     let [cw, ch] = [frame.size.cell_width, frame.size.cell_height].map(i64::from);
     if !graphics.is_enabled()
         || rect.width == 0
-        || rect.height != 1
+        || rect.height == 0
         || !(4..=512).contains(&cw)
         || !(6..=512).contains(&ch)
     {
@@ -581,7 +602,7 @@ pub(crate) fn place_row_face(
         i64::from(rect.x) * cw,
         i64::from(rect.y) * ch,
         (i64::from(rect.x) + i64::from(rect.width)) * cw,
-        (i64::from(rect.y) + 1) * ch,
+        (i64::from(rect.y) + i64::from(rect.height)) * ch,
     ];
     let clip_px = [left, top, right, bottom].map(|edge| edge as u32);
     // A one-cell face may need the full width to preserve the shared radius.

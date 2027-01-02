@@ -6,14 +6,15 @@ use super::{
 use crate::attachment_desktop;
 use crate::download_paths;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
-use crate::tree::{ChannelAttention, ChatCatalog, ChatLine, ChatLines, attention_posts};
+use crate::tree::{
+    ChannelAttention, ChatCatalog, ChatLine, ChatLines, attention_posts, attention_questions,
+};
 use anyhow::{Result, bail, ensure};
 use bkpr_protocol::roles::{RoleGrant, RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
 use bkpr_tui_framework::{EditAction, UiSurface, safe_text};
 use std::fmt::Write as _;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::{
     borrow::Cow,
@@ -24,6 +25,12 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 #[path = "chat_view.rs"]
 mod view;
 use view::{Hit, Paint};
+
+#[path = "chat_questions.rs"]
+mod questions;
+
+#[path = "chat_question_sync.rs"]
+mod question_sync;
 
 #[path = "path_form.rs"]
 pub(super) mod path_form;
@@ -160,6 +167,7 @@ struct History {
     error: Option<String>,
     visible_through: u64,
     read_failed: Option<u64>,
+    question_sync: question_sync::Sync,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -171,6 +179,12 @@ pub(super) enum Load {
         message: MessageId,
         sequence: u64,
         known_tail: u64,
+    },
+    QuestionJump {
+        message: MessageId,
+        sequence: u64,
+        known_tail: u64,
+        from_answer: Option<u64>,
     },
 }
 
@@ -337,9 +351,18 @@ enum Send {
 
 #[derive(PartialEq, Eq)]
 pub(super) enum JobKind {
+    QuestionResolve {
+        channel: ChannelId,
+        target: questions::Target,
+        focus_epoch: u64,
+    },
     History {
         epoch: u64,
         load: Load,
+    },
+    QuestionObservation {
+        epoch: u64,
+        observation: question_sync::Observation,
     },
     Roster {
         epoch: u64,
@@ -403,6 +426,7 @@ pub(super) enum Completion {
     History {
         entries: Vec<view::Entry>,
         older: bool,
+        cursor: ChannelCursor,
         supports_attachment_spans: bool,
     },
 }
@@ -421,7 +445,7 @@ impl Job {
                         supports_file_attachments: true,
                         supports_attachment_spans: true,
                         supports_events: true,
-                        supports_questions: false,
+                        supports_questions: true,
                     },
                 })?;
                 let Payload::Channels(ChannelResponse::History {
@@ -440,6 +464,16 @@ impl Job {
                     AttachmentSpanSupport::from_advertisement(supports_attachment_spans),
                 ));
             }
+            Self::Request(
+                request @ (ChannelRequest::Subscribe {
+                    supports_questions: true,
+                    ..
+                }
+                | ChannelRequest::Read {
+                    supports_questions: true,
+                    ..
+                }),
+            ) => return question_sync::run(endpoint, request),
             Self::Request(request) => request,
             Self::Role(request) => {
                 return super::roles_ui::request(endpoint, request).map(Completion::Role);
@@ -467,6 +501,7 @@ impl Job {
             ChannelResponse::History {
                 messages,
                 next_before,
+                cursor,
                 supports_attachment_spans,
                 ..
             } => Completion::History {
@@ -478,6 +513,7 @@ impl Job {
                         .collect()
                 },
                 older: next_before.is_some(),
+                cursor,
                 supports_attachment_spans,
             },
             response => Completion::Response(response),
@@ -587,6 +623,7 @@ pub(super) struct Chat {
     copy_action: CopyAction,
     downloads: Option<&'static download_paths::Directory>,
     file_cursor: Option<usize>,
+    questions: questions::State,
     paint: Paint,
     images: chat_images::Cache,
     image_cancels: HashMap<u64, CancellationToken>,
@@ -741,6 +778,7 @@ impl Chat {
         self.retain_active_history();
         self.picker = None;
         self.workspace = None;
+        self.questions.release_focus();
         self.candidates = Roster::default();
         self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
         self.channel_chooser = false;
@@ -801,6 +839,7 @@ impl Chat {
 
     /// Drop the popups that belong to keyboard focus.
     pub(super) fn dismiss_transients(&mut self) {
+        self.blur_questions();
         self.set_channel_chooser(false);
         if self.picker.is_some() {
             self.dismiss_picker();
@@ -808,6 +847,7 @@ impl Chat {
     }
 
     pub(super) fn jump(&mut self, target: Jump) {
+        self.questions.release_focus();
         let Jump {
             workspace,
             channel,
@@ -903,6 +943,7 @@ impl Chat {
             || old.is_none_or(|old| {
                 old.unread_attention != summary.unread_attention
                     || old.unread_attention_count != summary.unread_attention_count
+                    || questions::attention_count(old) != questions::attention_count(&summary)
             });
         let projected = self.workspace() == Some(summary.workspace_id.as_str());
         if self
@@ -952,6 +993,13 @@ impl Chat {
             self.close();
         }
         self.selected.remove(workspace);
+        for channel in self
+            .catalog
+            .values()
+            .filter(|channel| channel.workspace_id == workspace)
+        {
+            self.questions.remove_channel(&channel.id);
+        }
         self.drafts.retain(|id, _| {
             self.catalog
                 .get(id)
@@ -988,7 +1036,7 @@ impl Chat {
             {
                 entry.first = Some(channel);
             }
-            if channel.unread_attention {
+            if channel.unread_attention || questions::attention_count(channel) != 0 {
                 entry.attention.push(channel);
             }
         }
@@ -1036,10 +1084,30 @@ impl Chat {
             .into_iter()
             .map(|channel| ChannelAttention {
                 name: view::channel_label(&channel.id, Some(channel)),
-                posts: NonZeroU32::new(channel.unread_attention_count),
+                posts: (!channel.unread_attention || channel.unread_attention_count != 0)
+                    .then_some(channel.unread_attention_count),
+                questions: questions::attention_count(channel),
             })
             .collect();
         let posts = attention_posts(&channels);
+        let questions = attention_questions(&channels);
+        if questions != 0 {
+            let forms = questions::count_label(questions);
+            let attention = match posts {
+                Some(0) => forms,
+                Some(posts) => format!("{forms} · {posts} unread"),
+                None => format!("{forms} · unread"),
+            };
+            return ChatLine {
+                channel: if channels.len() == 1 {
+                    channels[0].name.clone()
+                } else {
+                    String::new()
+                },
+                attention: Some(attention),
+                channels,
+            };
+        }
         let (channel, attention) = match (channels.as_slice(), posts) {
             ([only], None) => (only.name.clone(), "needs attention".into()),
             ([only], Some(1)) => (only.name.clone(), "1 needs attention".into()),
@@ -1134,6 +1202,7 @@ impl Chat {
             self.lines_changed = true;
         }
         self.retain_active_history();
+        self.questions.release_focus();
         self.list_cursor = self
             .ids
             .iter()
@@ -1187,6 +1256,8 @@ impl Chat {
         self.picker = None;
         self.hover_channel(None);
         if open {
+            self.cancel_question_jump();
+            self.questions.release_focus();
             self.list_cursor = self
                 .active
                 .as_ref()
@@ -1211,6 +1282,10 @@ impl Chat {
             self.set_channel_chooser(false);
         }
         self.picker = None;
+        if open {
+            self.cancel_question_jump();
+            self.questions.release_focus();
+        }
         self.members_scroll = open.then_some(0);
         self.paint.invalidate_hits();
         self.redraw();
@@ -1337,6 +1412,7 @@ impl Chat {
     pub(super) fn accepts_draft_paste(&self, read_only: bool) -> bool {
         self.is_attending()
             && !self.file_focused()
+            && !self.questions_focused()
             && self.writable(read_only)
             && self
                 .active
@@ -1353,10 +1429,13 @@ impl Chat {
             if !read_only {
                 editor.form.paste(text);
             }
+        } else if self.questions_focused() {
+            self.paste_question(text, read_only);
         } else if self.accepts_draft_paste(read_only)
             && let Some(draft) = self.draft()
         {
             draft.paste(text);
+            self.questions.resume_composer();
         }
     }
 
@@ -1626,10 +1705,14 @@ impl Chat {
             Context::ChatMembers
         } else if self.channel_chooser {
             Context::ChatChannels
+        } else if self.questions_focused() {
+            self.question_context()
         } else if let Some(action) = self.focused_file_action() {
             Context::ChatAttachment { action }
         } else if self.completing() {
             Context::ChatMention
+        } else if self.questions.composer_guarded() {
+            Context::ChatComposerResumed
         } else {
             Context::Chat
         }
@@ -1643,6 +1726,13 @@ impl Chat {
         match action {
             ChatAction::Create => !read_only && self.catalog_ready && self.catalog_error.is_none(),
             ChatAction::FocusAttachment => self.files_visible(),
+            ChatAction::OldestQuestion => self
+                .summary()
+                .and_then(questions::live_open_questions)
+                .is_some(),
+            ChatAction::FocusQuestionAnswer => self.paint.visible_answers().next().is_some(),
+            ChatAction::QuestionPick => self.questions_focused() && !read_only,
+            ChatAction::ResumeComposer => self.questions.composer_guarded(),
             ChatAction::Choose if self.file_focused() => true,
             ChatAction::Manage => !read_only && self.summary().is_some_and(Self::can_manage),
             ChatAction::Members => {
@@ -1700,7 +1790,9 @@ impl Chat {
             }
             ChatAction::Choose => !self.ids.is_empty(),
             ChatAction::ChannelChooser => true,
-            ChatAction::Back => self.context() != Context::Chat,
+            ChatAction::Back => {
+                !matches!(self.context(), Context::Chat | Context::ChatComposerResumed)
+            }
         }
     }
 
@@ -2025,6 +2117,12 @@ impl Chat {
             }
             return Effect::None;
         }
+        if matches!(
+            self.context(),
+            Context::ChatQuestion | Context::ChatQuestionReview
+        ) {
+            return self.question_key(event, read_only);
+        }
         if let context @ Context::ChatAttachment { .. } = self.context() {
             match keyguide::lookup(context, event) {
                 Some(Action::Chat(ChatAction::Choose)) => return self.activate_focused_file(),
@@ -2057,6 +2155,16 @@ impl Chat {
         );
         match action {
             Some(Action::Chat(ChatAction::FocusAttachment)) => self.focus_file(true),
+            Some(Action::Chat(ChatAction::ResumeComposer)) => {
+                self.questions.resume_composer();
+                self.redraw();
+            }
+            Some(Action::Chat(ChatAction::OldestQuestion)) => {
+                return self.jump_oldest_question(false);
+            }
+            Some(Action::Chat(ChatAction::FocusQuestionAnswer)) => {
+                self.focus_question_answer(false)
+            }
             Some(Action::Chat(ChatAction::ChannelChooser)) => {
                 self.set_channel_chooser(!self.channel_chooser);
             }
@@ -2098,6 +2206,7 @@ impl Chat {
             Some(Action::Chat(ChatAction::Newline)) => {
                 if let Some(draft) = self.draft() {
                     draft.insert("\n", false);
+                    self.questions.resume_composer();
                     self.redraw_composer();
                 }
             }
@@ -2105,7 +2214,11 @@ impl Chat {
                 if let Some(draft) = self.draft() {
                     let files = draft.files.len();
                     draft.edit(edit);
-                    if draft.files.len() != files {
+                    let removed = draft.files.len() != files;
+                    if event.action == KeyAction::Press {
+                        self.questions.resume_composer();
+                    }
+                    if removed {
                         self.file_cursor = None;
                         self.invalidate_file_buttons();
                         self.redraw();
@@ -2222,6 +2335,9 @@ impl Chat {
             && let Some(draft) = self.draft()
         {
             let _ = edit.apply(draft);
+            if event.action == KeyAction::Press {
+                self.questions.resume_composer();
+            }
             self.redraw_composer();
         }
     }
@@ -2378,6 +2494,9 @@ impl Chat {
     }
 
     fn live_tail(&mut self) {
+        self.cancel_question_jump();
+        self.paint.clear_question_reveal();
+        self.questions.release_focus();
         let latest = self.summary().map_or(0, |summary| summary.last_sequence);
         if let Some(active) = &mut self.active {
             active.history.anchor = None;
@@ -2390,6 +2509,9 @@ impl Chat {
     }
 
     fn scroll(&mut self, delta: isize) {
+        self.cancel_question_jump();
+        self.paint.clear_question_reveal();
+        self.questions.cancel_pointer();
         let newest = self.summary().map_or(0, |summary| summary.last_sequence);
         let Some(active) = &mut self.active else {
             return;
@@ -2431,6 +2553,15 @@ impl Chat {
         use bkpr_protocol::{MouseAction as A, MouseButton as B};
         let hit = self.paint.hit(mouse.x, mouse.y);
         let writable = self.writable(read_only);
+        if button == B::Left
+            && action == A::Press
+            && !matches!(
+                hit,
+                Some(Hit::QuestionForm(_) | Hit::QuestionAnswer(_) | Hit::OldestQuestion)
+            )
+        {
+            self.blur_questions();
+        }
         if button == B::Left && action == A::Press && !matches!(hit, Some(Hit::FileAction(..))) {
             self.blur_file();
         }
@@ -2476,9 +2607,13 @@ impl Chat {
                     | Hit::FileReference(_)
                     | Hit::Widget(_)
                     | Hit::WidgetControl { .. }
-                    | Hit::WidgetMaximize { .. },
+                    | Hit::WidgetMaximize { .. }
+                    | Hit::QuestionForm(_)
+                    | Hit::QuestionAnswer(_)
+                    | Hit::OldestQuestion,
                 ),
             ) => self.scroll(if button == B::WheelUp { -3 } else { 3 }),
+            (B::Left, A::Press, Some(Hit::Composer)) => self.questions.resume_composer(),
             (B::Left, A::Press, Some(Hit::File(key))) => self.focus_card(key),
             (B::Left, A::Press, Some(Hit::Channel(index))) => {
                 if let Some(id) = self.ids.get(index).cloned() {
@@ -2550,6 +2685,18 @@ impl Chat {
         {
             return Some((JobKind::EditorRead(editor.token), Job::Request(request)));
         }
+        let epoch = self.epoch;
+        let history_ready = !self.pending.values().any(|kind| {
+            matches!(kind, JobKind::History { epoch: pending, .. }
+                | JobKind::QuestionObservation { epoch: pending, .. } if *pending == epoch)
+        });
+        if history_ready
+            && let Some(active) = &self.active
+            && self.catalog.contains_key(&active.id)
+            && let Some(load @ Load::QuestionJump { .. }) = &active.history.load
+        {
+            return Some(History::job(epoch, &active.id, load.clone()));
+        }
         if self.editor.is_none()
             && let Some(job) = self.next_roster_job(read_only)
         {
@@ -2558,42 +2705,30 @@ impl Chat {
         let active = self.active.as_mut()?;
         let channel = &active.id;
         let summary = self.catalog.get(channel)?;
-        let epoch = self.epoch;
-        if !self.pending.values().any(
-            |kind| matches!(kind, JobKind::History { epoch: pending, .. } if *pending == epoch),
-        ) {
+        if history_ready {
             let history = &mut active.history;
-            if history.load.is_none()
-                && history.error.is_none()
+            if let Some(load) = history.take_page() {
+                return Some(History::job(epoch, channel, load));
+            }
+            if let Some(job) = history.question_sync.next(
+                epoch,
+                channel,
+                summary.question_change,
+                &history.entries,
+                self.questions.unknown_targets(channel),
+            ) {
+                return Some(job);
+            }
+            if history.error.is_none()
                 && history.anchor.is_none()
                 && history.latest() < summary.last_sequence
             {
-                history.load = Some(if history.entries.is_empty() {
+                let load = if history.entries.is_empty() {
                     Load::Latest
                 } else {
                     Load::Newer(history.latest())
-                });
-            }
-            if let Some(load) = history.load.take() {
-                let (before, after) = match &load {
-                    Load::Latest => (None, None),
-                    Load::Older(sequence) => (Some(*sequence), None),
-                    Load::Newer(sequence) => (None, Some(*sequence)),
-                    Load::Jump { sequence, .. } => (None, Some(sequence.saturating_sub(1))),
                 };
-                return Some((
-                    JobKind::History { epoch, load },
-                    Job::Request(ChannelRequest::History {
-                        supports_attachment_spans: true,
-                        supports_events: true,
-                        supports_questions: false,
-                        supports_file_attachments: true,
-                        channel_id: channel.clone(),
-                        before,
-                        after,
-                        limit: PAGE,
-                    }),
-                ));
+                return Some(History::job(epoch, channel, load));
             }
         }
         if !read_only
@@ -2710,6 +2845,7 @@ impl Chat {
             self.pending.get(key),
             Some(
                 JobKind::Send(_)
+                    | JobKind::QuestionResolve { .. }
                     | JobKind::RoleSet(_)
                     | JobKind::AssignRole(_)
                     | JobKind::Invite(_)
@@ -2728,6 +2864,14 @@ impl Chat {
 
     pub(super) fn complete(&mut self, key: &str, result: Result<Completion>) -> Option<Feedback> {
         let kind = self.pending.remove(key)?;
+        if let JobKind::QuestionResolve {
+            channel,
+            target,
+            focus_epoch,
+        } = kind
+        {
+            return self.complete_question(channel, target, focus_epoch, result);
+        }
         if let JobKind::File { epoch } = kind {
             if self.epoch == epoch {
                 self.cancel_file_action();
@@ -2810,28 +2954,10 @@ impl Chat {
             return None;
         }
         if let JobKind::History { epoch, load } = kind {
-            if epoch == self.epoch
-                && let Some(active) = &mut self.active
-            {
-                // Repeated scrolling can queue the same boundary before this page arrives.
-                if active.history.load.as_ref() == Some(&load) {
-                    active.history.load = None;
-                }
-                match result {
-                    Ok(Completion::History {
-                        entries,
-                        older,
-                        supports_attachment_spans,
-                    }) => {
-                        self.attachment_span_support =
-                            AttachmentSpanSupport::from_advertisement(supports_attachment_spans);
-                        active.history.apply(load, entries, older)
-                    }
-                    Err(error) => active.history.error = Some(error_text(&error)),
-                    _ => active.history.error = Some("Unexpected history response".into()),
-                }
-            }
-            return None;
+            return self.complete_history(epoch, load, result);
+        }
+        if let JobKind::QuestionObservation { epoch, observation } = kind {
+            return self.complete_question_observation(epoch, observation, result);
         }
         if let JobKind::RoleSet(channel) = kind {
             return self.complete_role_set(channel, result);
@@ -3218,6 +3344,47 @@ impl Chat {
 }
 
 impl History {
+    fn job(epoch: u64, channel: &ChannelId, load: Load) -> (JobKind, Job) {
+        let (before, after) = match &load {
+            Load::Latest => (None, None),
+            Load::Older(sequence) => (Some(*sequence), None),
+            Load::Newer(sequence) => (None, Some(*sequence)),
+            Load::Jump { sequence, .. } | Load::QuestionJump { sequence, .. } => {
+                (None, Some(sequence.saturating_sub(1)))
+            }
+        };
+        (
+            JobKind::History { epoch, load },
+            Job::Request(ChannelRequest::History {
+                supports_attachment_spans: true,
+                supports_events: true,
+                supports_questions: true,
+                supports_file_attachments: true,
+                channel_id: channel.clone(),
+                before,
+                after,
+                limit: PAGE,
+            }),
+        )
+    }
+
+    fn take_page(&mut self) -> Option<Load> {
+        // Keep the exact jump intent until its page arrives or navigation replaces it.
+        if matches!(self.load, Some(Load::QuestionJump { .. })) {
+            return self.load.clone();
+        }
+        let load = match self.load.take()? {
+            Load::Older(sequence) => {
+                Load::Older(self.entries.front().map_or(sequence, view::Entry::sequence))
+            }
+            Load::Newer(sequence) => {
+                Load::Newer(self.entries.back().map_or(sequence, view::Entry::sequence))
+            }
+            load => load,
+        };
+        Some(load)
+    }
+
     fn latest(&self) -> u64 {
         self.entries.back().map_or(0, view::Entry::sequence)
     }
@@ -3234,34 +3401,49 @@ impl History {
             .saturating_sub(self.paused_at.unwrap_or_else(|| self.latest()))
     }
 
-    fn apply(&mut self, load: Load, messages: Vec<view::Entry>, older: bool) {
+    fn apply(&mut self, load: Load, messages: Vec<view::Entry>, older: bool, cursor: u64) {
         self.loaded = true;
         self.error = None;
         let prepend = matches!(load, Load::Older(_));
-        if matches!(load, Load::Latest | Load::Jump { .. }) {
+        let replace = matches!(
+            load,
+            Load::Latest | Load::Jump { .. } | Load::QuestionJump { .. }
+        );
+        if replace {
             self.entries.clear();
             self.bytes = 0;
             self.anchor = None;
             self.paused_at = None;
         }
+        // An appended page's snapshot says nothing about the retained entries.
+        self.question_sync.page_baseline(cursor, replace);
         if !matches!(load, Load::Newer(_)) {
             self.old = older;
         }
-        if let Load::Jump {
-            message,
-            sequence,
-            known_tail,
-        } = load
-        {
-            if messages.first().is_some_and(|entry| {
-                entry.message.message.id == message && entry.sequence() == sequence
-            }) {
-                self.anchor = Some(Anchor { sequence, line: 0 });
-                self.paused_at = Some(known_tail);
-                self.old = sequence > 1;
-            } else {
-                self.error = Some("Original channel message is no longer available".into());
+        match load {
+            Load::Jump {
+                message,
+                sequence,
+                known_tail,
+            } => {
+                if messages.first().is_some_and(|entry| {
+                    entry.message.message.id == message && entry.sequence() == sequence
+                }) {
+                    self.pause_at(sequence, known_tail);
+                    self.old = sequence > 1;
+                } else {
+                    self.error = Some("Original channel message is no longer available".into());
+                }
             }
+            Load::QuestionJump {
+                sequence,
+                known_tail,
+                ..
+            } => {
+                self.pause_at(sequence, known_tail);
+                self.old = sequence > 1;
+            }
+            _ => {}
         }
         let mut add = |entry: view::Entry| {
             self.bytes += entry.message.content_bytes();
@@ -3276,6 +3458,10 @@ impl History {
         } else {
             messages.into_iter().for_each(&mut add);
         }
+        self.trim(prepend);
+    }
+
+    fn trim(&mut self, prepend: bool) {
         while self.entries.len() > HISTORY_ROWS || self.bytes > HISTORY_BYTES {
             let front = !prepend
                 && self.anchor.is_none_or(|anchor| {
@@ -3292,6 +3478,11 @@ impl History {
             self.bytes -= entry.message.content_bytes();
             self.old |= front;
         }
+    }
+
+    fn pause_at(&mut self, sequence: u64, known_tail: u64) {
+        self.anchor = Some(Anchor { sequence, line: 0 });
+        self.paused_at = Some(known_tail);
     }
 }
 
@@ -3342,7 +3533,7 @@ pub(super) mod tests {
         }
     }
 
-    fn open_chat() -> (Chat, ChannelId) {
+    pub(super) fn open_chat() -> (Chat, ChannelId) {
         let mut chat = Chat {
             attachment_span_support: AttachmentSpanSupport::Legacy,
             ..Chat::default()
@@ -3995,7 +4186,7 @@ pub(super) mod tests {
         }
     }
 
-    fn posted(sequence: u64) -> MessageSummary {
+    pub(super) fn posted(sequence: u64) -> MessageSummary {
         MessageSummary {
             id: MessageId(format!("message-{sequence}")),
             sequence,
@@ -4179,6 +4370,10 @@ pub(super) mod tests {
                         }
                     )],
                     older: false,
+                    cursor: ChannelCursor {
+                        channel_id: channel.clone(),
+                        sequence: 12,
+                    },
                     supports_attachment_spans: false,
                 }),
             )
@@ -4441,6 +4636,47 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn question_sidebar_attention_survives_reading_and_honors_channel_policy() {
+        let mut chat = Chat::default();
+        let mut desk = channel("desk");
+        desk.last_sequence = 12;
+        desk.read_through = 0;
+        desk.unread_attention = true;
+        desk.unread_attention_count = 1;
+        desk.open_questions = Some(OpenQuestions {
+            count: 2,
+            oldest: MessageId("question-a".into()),
+            oldest_sequence: 4,
+            needs_attention: true,
+        });
+        chat.upsert(desk.clone());
+        let project = |chat: &mut Chat| {
+            chat.take_lines()
+                .unwrap()
+                .workspaces
+                .remove("workspace")
+                .unwrap()
+        };
+        assert_eq!(
+            project(&mut chat).attention.as_deref(),
+            Some("2 questions · 1 unread")
+        );
+        desk.read_through = 12;
+        desk.unread_attention = false;
+        desk.unread_attention_count = 0;
+        chat.upsert(desk.clone());
+        let line = project(&mut chat);
+        assert_eq!(line.attention.as_deref(), Some("2 questions"));
+        assert_eq!(attention_posts(&line.channels), Some(0));
+
+        desk.open_questions.as_mut().unwrap().needs_attention = false;
+        chat.upsert(desk);
+        let line = project(&mut chat);
+        assert_eq!(line.attention, None);
+        assert!(line.channels.is_empty());
+    }
+
+    #[test]
     fn the_sidebar_line_shows_the_last_channel_until_one_needs_attention() {
         let mut chat = Chat::default();
         let mut elsewhere = channel("elsewhere");
@@ -4517,7 +4753,8 @@ pub(super) mod tests {
         ]));
         let attention = |name: &str, posts| ChannelAttention {
             name: name.into(),
-            posts: NonZeroU32::new(posts),
+            posts: (posts != 0).then_some(posts),
+            questions: 0,
         };
         let lines = chat.take_lines().unwrap();
         assert_eq!(lines.catalog, ChatCatalog::Ready);
@@ -4587,7 +4824,7 @@ pub(super) mod tests {
 
     #[test]
     fn repeated_history_boundary_does_not_request_the_same_page_twice() {
-        let (mut chat, _) = open_chat();
+        let (mut chat, channel) = open_chat();
         let boundary = Load::Older(6);
         let history = &mut chat.active.as_mut().unwrap().history;
         history.anchor = Some(Anchor {
@@ -4616,6 +4853,10 @@ pub(super) mod tests {
         let page = Completion::History {
             entries: vec![entry],
             older: true,
+            cursor: ChannelCursor {
+                channel_id: channel,
+                sequence: 12,
+            },
             supports_attachment_spans: false,
         };
         assert!(chat.complete(&key, Ok(page)).is_none());
