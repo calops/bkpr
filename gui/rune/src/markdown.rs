@@ -4,7 +4,7 @@
 //! subset into text plus styled byte ranges.
 
 use bkpr_mobile_core::chat_history::mention_slot;
-use bkpr_mobile_core::chat_markdown::{self, InlineText};
+use bkpr_mobile_core::chat_markdown::{self, InlineText, visible_html};
 use htmlparser::{Token, Tokenizer};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeStream};
 use std::ops::Range;
@@ -105,6 +105,12 @@ impl InlineText for Rich {
         let mut lists: Vec<Option<u64>> = Vec::new();
         let mut styles: Vec<Open> = Vec::new();
         let mut started = false;
+        // Where the text of the last list item starts, after its marker.
+        let mut item_start = None;
+        // An HTML block's source, and whether the text before it still has to end its line.
+        let (mut html_block, mut ends_line) = (String::new(), false);
+        // A comment with a space before it, which shows none of a space after it.
+        let mut spaced_comment = false;
         let begin = |out: &mut Rich, started: &mut bool, indent: usize, marker: Option<String>| {
             if *started {
                 out.text.push('\n');
@@ -143,9 +149,32 @@ impl InlineText for Rich {
         // An escape or entity ends a text event; merged, a link's label stays one link.
         for event in TextMergeStream::new(Parser::new_ext(source, INLINE_OPTIONS)) {
             let indent = lists.len().saturating_sub(1);
+            let after_space = std::mem::take(&mut spaced_comment);
+            if matches!(event, Event::Text(_) | Event::Code(_)) && std::mem::take(&mut ends_line) {
+                begin(&mut out, &mut started, indent, None);
+            }
             match event {
                 Event::SoftBreak | Event::HardBreak => begin(&mut out, &mut started, indent, None),
-                Event::Start(Tag::Paragraph) => begin(&mut out, &mut started, indent, None),
+                Event::Start(Tag::Paragraph) => {
+                    begin(&mut out, &mut started, indent, None);
+                    ends_line = false;
+                }
+                Event::Start(Tag::HtmlBlock) => {
+                    html_block.clear();
+                    ends_line = started && item_start != Some(out.text.len());
+                }
+                Event::Html(html) => html_block.push_str(&html),
+                Event::End(TagEnd::HtmlBlock) => {
+                    let shown = visible_html(&html_block)?;
+                    if !shown.is_empty() {
+                        if ends_line {
+                            begin(&mut out, &mut started, indent, None);
+                        }
+                        push(&mut out, &shown, style(&styles, false));
+                        started = true;
+                        ends_line = true;
+                    }
+                }
                 Event::Start(Tag::List(first)) => lists.push(first),
                 Event::End(TagEnd::List(_)) => {
                     lists.pop()?;
@@ -160,6 +189,8 @@ impl InlineText for Rich {
                         _ => ["• ", "◦ ", "▪ "][indent % 3].to_owned(),
                     };
                     begin(&mut out, &mut started, indent, Some(marker));
+                    item_start = Some(out.text.len());
+                    ends_line = false;
                 }
                 Event::End(TagEnd::Paragraph | TagEnd::Item) => {}
                 Event::Start(Tag::Strong) => styles.push(Open::Strong),
@@ -177,11 +208,18 @@ impl InlineText for Rich {
                 }
                 Event::Text(text) => {
                     started = true;
-                    push(&mut out, &text, style(&styles, false));
+                    let text = text
+                        .strip_prefix(' ')
+                        .filter(|_| after_space)
+                        .unwrap_or(&text);
+                    push(&mut out, text, style(&styles, false));
                 }
                 Event::Code(text) => {
                     started = true;
                     push(&mut out, &text, style(&styles, true));
+                }
+                Event::InlineHtml(html) if html.starts_with("<!--") => {
+                    spaced_comment = after_space || out.text.ends_with(' ');
                 }
                 Event::InlineHtml(html) => match html.trim() {
                     "</u>" => match styles.pop() {
@@ -391,6 +429,18 @@ mod tests {
             r#"<font color="red">@Mira</font>"#,
         ] {
             assert_eq!(mentioned(body, &["@Mira"]), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_comment_neither_shows_its_mentions_nor_moves_those_around_it() {
+        let ren = [("@Ren".to_owned(), 1)];
+        for body in [
+            "<!-- @Mira --> \n\nask @Ren",
+            "ask <!-- @Mira --> *or* @Ren",
+            "# <!-- @Mira --> @Ren",
+        ] {
+            assert_eq!(mentioned(body, &["@Mira", "@Ren"]), ren, "{body}");
         }
     }
 
@@ -911,5 +961,153 @@ mod block_tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].attachment, "img-1");
         assert_eq!(images[0].label, "x");
+    }
+
+    /// The text of every block of `body`, with a table's cells as blocks of their own.
+    fn shown(body: &str) -> Vec<String> {
+        blocks(body, &[], [])
+            .into_iter()
+            .flat_map(|block| {
+                let cells = block.table_rows.into_iter().flat_map(|row| row.cells);
+                let cells: Vec<_> = cells.map(|cell| cell.text.text).collect();
+                if cells.is_empty() {
+                    vec![block.text.text]
+                } else {
+                    cells
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn comments_are_invisible_wherever_markdown_allows_them() {
+        for (body, expected) in [
+            ("one <!-- two --> three", &["one three"][..]),
+            ("one<!-- two\ntwo -- > --> three", &["one three"]),
+            ("a<!---->b<!-->c<!--->d", &["abcd"]),
+            (
+                "before\n\n<!-- a\n\n**b** -->\n\nafter",
+                &["before", "after"],
+            ),
+            ("before\n<!-- a -->\nafter", &["before", "after"]),
+            ("<!-- a --><!-- b -->", &[]),
+            ("<!-- a --> after", &["after"]),
+            ("<!-- a\n--> after\n\nlast", &["after", "last"]),
+            ("# <!-- a --> Title", &["Title"]),
+            ("# <!-- a -->\n\ntext", &["text"]),
+            ("> <!-- a -->\n\ntext", &["text"]),
+            ("> one <!-- a\n> b --> two", &["one two"]),
+            ("> one\n>\n> <!-- a\n> b -->\n>\n> two", &["one\ntwo"]),
+            ("- one <!-- a -->\n- <!-- b --> two", &["• one \n• two"]),
+            ("- one\n  <!-- a -->\n  two", &["• one\ntwo"]),
+            (
+                "| a | b |\n| - | - |\n| <!-- c --> **d** | e <!-- f --> |",
+                &["a", "b", "d", "e "],
+            ),
+        ] {
+            assert_eq!(shown(body), expected, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_around_a_comment_keeps_its_styles_and_links() {
+        let body = "**one** <!-- [x](https://hidden.test) -->[two](https://example.test)";
+        assert_eq!(
+            blocks(body, &[], [])[0].text,
+            styled("**one** [two](https://example.test)")
+        );
+        // Taking the comment out of the source would make a link of this.
+        let [block] = &blocks("[a]<!-- b -->(https://example.test)", &[], [])[..] else {
+            panic!("one block");
+        };
+        assert_eq!(block.text, Rich::plain("[a](https://example.test)"));
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_comment_is_shown() {
+        for (body, expected) in [
+            ("`<!-- a -->`", "<!-- a -->"),
+            ("```html\n<!-- a -->\n```", "<!-- a -->"),
+            ("    <!-- a -->", "<!-- a -->"),
+            (r"\<!-- a -->", "<!-- a -->"),
+            ("&lt;!-- a --&gt;", "<!-- a -->"),
+            ("one <!-- a", "one <!-- a"),
+            ("<!-- a", "<!-- a"),
+            ("one <!- a -->", "one <!- a -->"),
+            (
+                r#"<i title="<!-- a -->">b</i>"#,
+                r#"<i title="<!-- a -->">b</i>"#,
+            ),
+            (
+                "<div title=\"<!-- a -->\">\nb\n</div>",
+                "<div title=\"<!-- a -->\">\nb\n</div>",
+            ),
+            (
+                "<script>\n\"<!-- a -->\"\n</script>",
+                "<script>\n\"<!-- a -->\"\n</script>",
+            ),
+        ] {
+            assert_eq!(shown(body), [expected], "{body:?}");
+        }
+    }
+
+    #[test]
+    fn markup_shown_as_written_still_hides_its_comments() {
+        for (body, expected) in [
+            ("<mark>a</mark> <!-- b --> c", "<mark>a</mark> c"),
+            ("<div>\n<!-- a -->b\n</div>", "<div>\nb\n</div>"),
+            (
+                "- a <!-- b -->c\n\n  ```\n  <!-- d -->\n  ```",
+                "- a c\n\n  ```\n  <!-- d -->\n  ```",
+            ),
+        ] {
+            assert_eq!(shown(body), [expected], "{body:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_blocks_leave_no_extra_space() {
+        let gaps = |body| -> Vec<_> {
+            (blocks(body, &[], []).iter())
+                .map(|block| block.blank_lines)
+                .collect()
+        };
+        assert_eq!(gaps("<!-- a -->\n\none\n\n<!-- b -->\n\ntwo"), [0, 1]);
+        assert_eq!(gaps("one\n\n\n<!-- b -->\ntwo"), [0, 2]);
+    }
+
+    #[test]
+    fn nothing_inside_a_comment_can_be_pressed() {
+        let attachments = [attachment("img-1", "", true)];
+        let body = "<!-- [File 1] ![x](attachment:img-1) -->\n\n\
+                    a <!-- [File 2] --> ![y](attachment:img-1) <!-- b --> **c** [File 3]";
+        let rendered = blocks(
+            body,
+            &attachments,
+            [
+                caption(body, "[File 1]", "one"),
+                caption(body, "[File 2]", "two"),
+                caption(body, "[File 3]", "three"),
+            ],
+        );
+        let [before, image, after] = &rendered[..] else {
+            panic!("{rendered:?}");
+        };
+        assert_eq!(before.text, Rich::plain("a "));
+        assert_eq!((image.label.as_str(), image.image_slot), ("y", 0));
+        assert_eq!(after.text, styled(r"**c** \[[**File 3**](<three>)\]"));
+    }
+
+    #[test]
+    fn captions_keep_their_place_beside_comments_in_literal_markup() {
+        let body = "<mark>a</mark> <!-- b --> [File 1] <!-- c -->d";
+        let rendered = blocks(body, &[], [caption(body, "[File 1]", "one")]);
+        assert_eq!(
+            rendered[0].text,
+            styled(r"\<mark\>a\<\/mark\> \[[**File 1**](<one>)\] d")
+        );
+        let body = "<!-- b --> see [File 1]";
+        let rendered = blocks(body, &[], [caption(body, "[File 1]", "one")]);
+        assert_eq!(rendered[0].text, styled(r"see \[[**File 1**](<one>)\]"));
     }
 }

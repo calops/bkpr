@@ -13,7 +13,7 @@ pub trait InlineText: Clone + Default {
     fn plain(text: &str) -> Self;
     /// Render inline CommonMark (emphasis, strong, strikethrough, code, links, lists,
     /// underline), or `None` for markup the front end cannot present, which is then shown
-    /// literally.
+    /// literally. HTML comments are left out; [`visible_html`] does so for an HTML block.
     fn from_markdown(source: &str) -> Option<Self>;
 }
 
@@ -164,7 +164,8 @@ fn valid_key(key: &str) -> bool {
 /// widget blocks if they name a widget script.
 /// Render only the label inside each committed caption as a bold, theme-colored native link.
 /// The caller must authorize each action in the displayed post before acting. Invalid ranges
-/// stay inert; source that would hide an authorized caption is shown literally.
+/// stay inert; source that would hide an authorized caption is shown literally, except for an HTML
+/// comment, which hides its captions too.
 pub fn chat_markdown_with_attachments<'a, T: InlineText>(
     body: &str,
     attachments: &[ChatAttachment],
@@ -204,6 +205,16 @@ pub fn chat_markdown_with_annotations<'a, T: InlineText>(
             label: Label::Caption(caption.glyph),
         })
         .collect();
+    if !captions.is_empty() {
+        let comments = comments(body, BLOCK_OPTIONS);
+        for caption in &mut captions {
+            let range = &caption.range;
+            if (comments.iter()).any(|hidden| hidden.start < range.start && range.end < hidden.end)
+            {
+                caption.range = NOWHERE;
+            }
+        }
+    }
     captions.extend(placed_mentions(body, mentions));
     captions.sort_unstable_by_key(|caption| caption.range.start);
     let mut end = 0;
@@ -235,9 +246,8 @@ fn placed_mentions<'a>(
     if mentions.is_empty() {
         return Vec::new();
     }
-    let options = INLINE_OPTIONS | Options::ENABLE_TABLES;
     let (mut hidden, mut styled) = (0..0, 0_usize);
-    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(body, BLOCK_OPTIONS).into_offset_iter() {
         match event {
             Event::Start(
                 Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock,
@@ -264,7 +274,7 @@ fn placed_mentions<'a>(
             range: if covered == mention.range.end {
                 mention.range
             } else {
-                usize::MAX..usize::MAX
+                NOWHERE
             },
             action_key: mention.key,
             label: Label::Mention,
@@ -275,6 +285,147 @@ fn placed_mentions<'a>(
 type Edit<'a> = (Range<usize>, Option<&'a Annotation<'a>>);
 
 const INLINE_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
+const BLOCK_OPTIONS: Options = INLINE_OPTIONS.union(Options::ENABLE_TABLES);
+
+/// Where an annotation goes that shows nowhere but still reserves its key: past every block.
+const NOWHERE: Range<usize> = usize::MAX..usize::MAX;
+
+/// What an HTML block that starts with a comment shows as literal text, or `None` for any other
+/// block.
+pub fn visible_html(html: &str) -> Option<String> {
+    comment_length(html.trim_start())?;
+    let shown: String = visible(html, 0..html.len(), &html_comments(html)).collect();
+    Some(shown.trim().to_owned())
+}
+
+/// The comments in the source of an HTML block, in order, without what is only text in a tag's
+/// attribute or a script.
+fn html_comments(html: &str) -> Vec<Range<usize>> {
+    let mut comments = Vec::new();
+    let mut at = 0;
+    while let Some(next) = html[at..].find('<') {
+        at += next;
+        let rest = &html[at..];
+        if let Some(length) = comment_length(rest) {
+            comments.push(at..at + length);
+            at += length;
+        } else if rest.starts_with("<!--") || holds_raw_text(rest) {
+            break;
+        } else {
+            at += tag_length(rest);
+        }
+    }
+    comments
+}
+
+/// The length of the HTML comment `source` starts with.
+fn comment_length(source: &str) -> Option<usize> {
+    let inside = source.strip_prefix("<!--")?;
+    if let Some(empty) = ["<!-->", "<!--->"]
+        .into_iter()
+        .find(|empty| source.starts_with(empty))
+    {
+        return Some(empty.len());
+    }
+    Some("<!--".len() + inside.find("-->")? + "-->".len())
+}
+
+/// Whether `source` starts with a tag whose content is text, where nothing is a comment.
+fn holds_raw_text(source: &str) -> bool {
+    ["script", "style", "textarea", "title"].iter().any(|name| {
+        source
+            .get(1..=name.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+            && !source[1 + name.len()..].starts_with(|ch: char| ch.is_ascii_alphanumeric())
+    })
+}
+
+/// The length of the tag `source` starts with, whose quoted attributes may contain `>`, or of its
+/// `<` if it starts with none. A tag without an end takes all of `source`.
+fn tag_length(source: &str) -> usize {
+    if !source[1..].starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '/') {
+        return 1;
+    }
+    let mut quote = None;
+    for (at, byte) in source.bytes().enumerate() {
+        match (quote, byte) {
+            (None, b'>') => return at + 1,
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (Some(open), _) if open == byte => quote = None,
+            _ => {}
+        }
+    }
+    source.len()
+}
+
+/// The HTML comments of Markdown `source`, in order.
+fn comments(source: &str, options: Options) -> Vec<Range<usize>> {
+    if !source.contains("<!--") {
+        return Vec::new();
+    }
+    let mut comments = Vec::new();
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match event {
+            Event::InlineHtml(html) if html.starts_with("<!--") => comments.push(range),
+            Event::Start(Tag::HtmlBlock) => comments.extend(
+                html_comments(&source[range.clone()])
+                    .into_iter()
+                    .map(|inner| range.start + inner.start..range.start + inner.end),
+            ),
+            _ => {}
+        }
+    }
+    comments
+}
+
+/// The parts of `source` in `range` outside `comments`. Of the spaces on both sides of a comment,
+/// one remains, or none where the comment starts a line.
+fn visible<'a>(
+    source: &'a str,
+    range: Range<usize>,
+    comments: &[Range<usize>],
+) -> impl Iterator<Item = &'a str> {
+    let mut parts = Vec::new();
+    let mut at = range.start;
+    for comment in comments {
+        if comment.end <= at || range.end <= comment.start {
+            continue;
+        }
+        parts.push(&source[at..comment.start.max(at)]);
+        at = comment.end.min(range.end);
+        let before = &source[..comment.start];
+        if (before.is_empty() || before.ends_with([' ', '\n']))
+            && source[at..range.end].starts_with(' ')
+        {
+            at += 1;
+        }
+    }
+    parts.push(&source[at..range.end]);
+    parts.into_iter()
+}
+
+/// Whether `source` has comments and nothing else to show.
+fn only_comments(source: &str, comments: &[Range<usize>]) -> bool {
+    !comments.is_empty()
+        && visible(source, 0..source.len(), comments).all(|part| part.trim().is_empty())
+}
+
+/// How much of inline `source` is comments and the space around them, before anything else. Alone,
+/// a fragment that starts with a comment would parse as an HTML block.
+fn leading_comments(source: &str) -> usize {
+    let mut length = 0;
+    loop {
+        let rest = source[length..].trim_start_matches([' ', '\t']);
+        let Some(comment) = comment_length(rest) else {
+            return if length == 0 {
+                0
+            } else {
+                source.len() - rest.len()
+            };
+        };
+        length = source.len() - rest.len() + comment;
+    }
+}
 
 fn blocks<T: InlineText>(
     body: &str,
@@ -282,13 +433,19 @@ fn blocks<T: InlineText>(
     captions: &[Annotation<'_>],
 ) -> Vec<ChatBlock<T>> {
     let mut result = Vec::new();
-    let options = INLINE_OPTIONS | Options::ENABLE_TABLES;
-    let mut events = Parser::new_ext(body, options).into_offset_iter();
+    let mut events = Parser::new_ext(body, BLOCK_OPTIONS).into_offset_iter();
     let mut table_cells_left = TABLE_CELL_BUDGET;
     let mut next_image_slot = 0;
     let mut end = 0;
+    // The gap before a block of comments, which the block after it takes over.
+    let mut hidden_gap = None;
     while let Some((event, outer)) = events.next() {
         let gap = append_gap(body, end..outer.start.max(end), captions, &mut result);
+        let gap = match hidden_gap.take() {
+            Some(_) if result.is_empty() => 0,
+            Some(before) => gap.max(before),
+            None => gap,
+        };
         end = outer.end.max(end);
         let mut visibility = SourceVisibility::new(&outer, captions);
         let fallback_kind = if matches!(event, Event::Start(Tag::CodeBlock(_))) {
@@ -418,53 +575,51 @@ fn blocks<T: InlineText>(
                         continue;
                     }
                 }
-                Some(match tag {
-                    Tag::Heading { level, .. } => ChatBlock {
-                        kind: ChatBlockKind::Heading,
-                        level: level as i32,
-                        text: inner.map_or_else(T::default, |range| {
-                            visibility.cover(&range);
-                            styled_fragment(body, range, captions, InlineSyntax::Plain)
-                        }),
-                        ..ChatBlock::default()
-                    },
-                    Tag::CodeBlock(_) => ChatBlock {
-                        kind: ChatBlockKind::Code,
-                        text: literal_edited(
-                            code.strip_suffix('\n').unwrap_or(&code),
-                            &code_captions,
-                            captions,
-                        ),
-                        ..ChatBlock::default()
-                    },
+                let (kind, level, text) = match tag {
+                    Tag::Heading { level, .. } => {
+                        let text = inner.map_or_else(
+                            || Some(T::default()),
+                            |mut range| {
+                                visibility.cover(&range);
+                                range.start += leading_comments(&body[range.clone()]);
+                                if range.is_empty() {
+                                    return None;
+                                }
+                                styled_fragment(body, range, captions, InlineSyntax::Plain)
+                            },
+                        );
+                        (ChatBlockKind::Heading, level as i32, text)
+                    }
+                    Tag::CodeBlock(_) => {
+                        let code = code.strip_suffix('\n').unwrap_or(&code);
+                        let text = literal_edited(code, &code_captions, captions, &[]);
+                        (ChatBlockKind::Code, 0, Some(text))
+                    }
                     Tag::BlockQuote(_) => {
                         visibility.cover(&outer);
-                        ChatBlock {
-                            kind: ChatBlockKind::Quote,
-                            text: styled_fragment(
-                                body,
-                                outer.clone(),
-                                captions,
-                                InlineSyntax::Quote {
-                                    starts_line: true,
-                                    trim: false,
-                                },
-                            ),
-                            ..ChatBlock::default()
-                        }
+                        let syntax = InlineSyntax::Quote {
+                            starts_line: true,
+                            trim: false,
+                        };
+                        let text = styled_fragment(body, outer.clone(), captions, syntax);
+                        (ChatBlockKind::Quote, 0, text)
                     }
                     _ => {
                         visibility.cover(&outer);
-                        ChatBlock {
-                            text: styled_fragment(
-                                body,
-                                outer.clone(),
-                                captions,
-                                InlineSyntax::Plain,
-                            ),
-                            ..ChatBlock::default()
-                        }
+                        let text =
+                            styled_fragment(body, outer.clone(), captions, InlineSyntax::Plain);
+                        (ChatBlockKind::Prose, 0, text)
                     }
+                };
+                let Some(text) = text else {
+                    hidden_gap = Some(gap);
+                    continue;
+                };
+                Some(ChatBlock {
+                    kind,
+                    level,
+                    text,
+                    ..ChatBlock::default()
                 })
             }
             Event::Rule => Some(ChatBlock {
@@ -477,10 +632,16 @@ fn blocks<T: InlineText>(
         // This also catches GFM discarding overflow cells and syntax outside inner ranges.
         let block = block
             .filter(|_| visibility.is_complete())
-            .unwrap_or_else(|| ChatBlock {
-                kind: fallback_kind,
-                text: literal_fragment(body, outer, captions),
-                ..ChatBlock::default()
+            .unwrap_or_else(|| {
+                let comments = match fallback_kind {
+                    ChatBlockKind::Code => Vec::new(),
+                    _ => comments(&body[outer.clone()], BLOCK_OPTIONS),
+                };
+                ChatBlock {
+                    kind: fallback_kind,
+                    text: literal_fragment(body, outer, captions, &comments),
+                    ..ChatBlock::default()
+                }
             });
         result.push(ChatBlock {
             blank_lines: gap,
@@ -507,7 +668,7 @@ fn append_gap<T: InlineText>(
     let leading = gap.len() - from_first_line.len();
     let start = range.start + leading;
     result.push(ChatBlock {
-        text: literal_fragment(body, start..start + source.len(), captions),
+        text: literal_fragment(body, start..start + source.len(), captions, &[]),
         blank_lines: blank_lines(&gap[..leading]),
         ..ChatBlock::default()
     });
@@ -562,9 +723,11 @@ fn table<'a, T: InlineText>(
                 let fragment = &body[range.clone()];
                 let trimmed = fragment.trim_start();
                 let start = range.end - trimmed.len();
-                let range = start..start + trimmed.trim_end().len();
+                let mut range = start..start + trimmed.trim_end().len();
                 visibility.cover(&range);
-                let text = styled_fragment(body, range, captions, InlineSyntax::TableCell);
+                range.start += leading_comments(&body[range.clone()]);
+                let text = styled_fragment(body, range, captions, InlineSyntax::TableCell)
+                    .unwrap_or_default();
                 cells.push(ChatTableCell { text, alignment });
             }
             Event::End(TagEnd::TableHead | TagEnd::TableRow) if !cut_off => {
@@ -691,6 +854,8 @@ impl SplitSource<'_> {
         visibility: &mut SourceVisibility<'_>,
         blocks: &mut Vec<ChatBlock<T>>,
     ) {
+        visibility.cover(&range);
+        range.start += leading_comments(&self.body[range.clone()]);
         let raw = &self.body[range.clone()];
         let (kind, syntax) =
             if quoted {
@@ -717,12 +882,13 @@ impl SplitSource<'_> {
                 }
                 (ChatBlockKind::Prose, InlineSyntax::Plain)
             };
-        visibility.cover(&range);
-        blocks.push(ChatBlock {
-            kind,
-            text: styled_fragment(self.body, range, self.captions, syntax),
-            ..ChatBlock::default()
-        });
+        if let Some(text) = styled_fragment(self.body, range, self.captions, syntax) {
+            blocks.push(ChatBlock {
+                kind,
+                text,
+                ..ChatBlock::default()
+            });
+        }
     }
 }
 
@@ -741,8 +907,15 @@ fn quote_line(line: &str, starts_line: bool) -> &str {
     if starts_line { unquote(line) } else { line }
 }
 
-fn styled<T: InlineText>(source: &str) -> T {
-    T::from_markdown(source).unwrap_or_else(|| T::plain(source))
+fn styled<T: InlineText>(source: &str, comments: &[Range<usize>]) -> T {
+    T::from_markdown(source).unwrap_or_else(|| plain(source, comments))
+}
+
+fn plain<T: InlineText>(source: &str, comments: &[Range<usize>]) -> T {
+    if comments.is_empty() {
+        return T::plain(source);
+    }
+    T::plain(&visible(source, 0..source.len(), comments).collect::<String>())
 }
 
 #[derive(Clone, Copy)]
@@ -820,10 +993,12 @@ impl<'a> SourceVisibility<'a> {
     }
 }
 
+/// `comments` are ranges of the fragment, as for the functions below.
 fn literal_fragment<T: InlineText>(
     body: &str,
     range: Range<usize>,
     captions: &[Annotation<'_>],
+    comments: &[Range<usize>],
 ) -> T {
     let source = &body[range.clone()];
     let edits: Vec<_> = captions_in(&range, captions)
@@ -835,28 +1010,30 @@ fn literal_fragment<T: InlineText>(
             )
         })
         .collect();
-    literal_edited(source, &edits, captions)
+    literal_edited(source, &edits, captions, comments)
 }
 
 fn literal_edited<T: InlineText>(
     source: &str,
     edits: &[Edit<'_>],
     captions: &[Annotation<'_>],
+    comments: &[Range<usize>],
 ) -> T {
     if !edits.is_empty()
-        && let Some(text) = styled_edited(source, edits, captions, true)
+        && let Some(text) = styled_edited(source, edits, captions, comments, true)
     {
         return text;
     }
-    T::plain(source)
+    plain(source, comments)
 }
 
+/// The styled source in `range`, or `None` if that is nothing but comments.
 fn styled_fragment<T: InlineText>(
     body: &str,
     range: Range<usize>,
     captions: &[Annotation<'_>],
     syntax: InlineSyntax,
-) -> T {
+) -> Option<T> {
     let untrimmed = syntax.normalize(&body[range.clone()]);
     let (normalized, leading) = if matches!(syntax, InlineSyntax::Quote { trim: true, .. }) {
         let left_trimmed = untrimmed.trim_start();
@@ -867,8 +1044,12 @@ fn styled_fragment<T: InlineText>(
     } else {
         (untrimmed.as_ref(), 0)
     };
+    let comments = comments(normalized, INLINE_OPTIONS);
+    if only_comments(normalized, &comments) {
+        return None;
+    }
     if captions.is_empty() {
-        return styled(normalized);
+        return Some(styled(normalized, &comments));
     }
 
     let exact = captions_in(&range, captions);
@@ -884,10 +1065,11 @@ fn styled_fragment<T: InlineText>(
         })
         .collect();
     if committed.len() != exact.len() {
-        return literal_fragment(body, range, captions);
+        let comments = self::comments(&body[range.clone()], BLOCK_OPTIONS);
+        return Some(literal_fragment(body, range, captions, &comments));
     }
     if committed.is_empty() && !normalized.contains(['[', '<']) {
-        return styled(normalized);
+        return Some(styled(normalized, &comments));
     }
     let mut candidates: Vec<_> = committed
         .iter()
@@ -933,7 +1115,7 @@ fn styled_fragment<T: InlineText>(
             .into_iter()
             .map(|(span, key)| (span, Some(key)))
             .collect::<Vec<_>>();
-        return literal_edited(normalized, &edits, captions);
+        return Some(literal_edited(normalized, &edits, captions, &comments));
     }
     edits.extend(
         candidates
@@ -941,13 +1123,14 @@ fn styled_fragment<T: InlineText>(
             .map(|(range, key, _)| (range, Some(key))),
     );
     if edits.is_empty() {
-        return styled(normalized);
+        return Some(styled(normalized, &comments));
     }
     edits.sort_unstable_by_key(|(range, _)| range.start);
-    styled_edited(normalized, &edits, captions, false).unwrap_or_else(|| {
+    let text = styled_edited(normalized, &edits, captions, &comments, false);
+    Some(text.unwrap_or_else(|| {
         edits.retain(|(_, key)| key.is_some());
-        literal_edited(normalized, &edits, captions)
-    })
+        literal_edited(normalized, &edits, captions, &comments)
+    }))
 }
 
 fn attachment_label(caption: &str) -> Option<&str> {
@@ -962,20 +1145,27 @@ fn styled_edited<T: InlineText>(
     source: &str,
     edits: &[Edit<'_>],
     captions: &[Annotation<'_>],
+    comments: &[Range<usize>],
     literal: bool,
 ) -> Option<T> {
     let mut markdown = String::with_capacity(source.len());
-    let push_source = |output: &mut String, text| {
+    let push_visible = |output: &mut String, range| {
+        for part in visible(source, range, comments) {
+            push_literal(output, part);
+        }
+    };
+    let push_source = |output: &mut String, range: Range<usize>| {
         if literal {
-            push_literal(output, text);
+            push_visible(output, range);
         } else {
-            output.push_str(text);
+            output.push_str(&source[range]);
         }
     };
     let mut generated = Vec::new();
     let mut end = 0;
     for (range, caption) in edits {
-        push_source(&mut markdown, source.get(end..range.start)?);
+        source.get(end..range.start)?;
+        push_source(&mut markdown, end..range.start);
         if let Some(caption) = caption {
             let text = source.get(range.clone())?;
             let (text, close) = match caption.label {
@@ -998,11 +1188,11 @@ fn styled_edited<T: InlineText>(
             generated.push((start..markdown.len(), caption.action_key));
             markdown.push_str(close);
         } else {
-            push_literal(&mut markdown, source.get(range.clone())?);
+            push_visible(&mut markdown, range.clone());
         }
         end = range.end;
     }
-    push_source(&mut markdown, &source[end..]);
+    push_source(&mut markdown, end..source.len());
 
     // The app uses the same CommonMark options. Prove that every recognized action
     // link comes from a replacement rather than from authored text or a reference.
