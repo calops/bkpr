@@ -35,6 +35,7 @@ pub(super) const CAP_CHANNEL_REPLY_ACK: u64 = 1024;
 pub(super) const CAP_CURATED_USAGE: u64 = 2048;
 pub(super) const CAP_CHANNEL_ATTACHMENT_SPANS: u64 = 8192;
 pub(super) const CAP_CHANNEL_AGENT_POST_DEFAULTS: u64 = 16384;
+pub(super) const CAP_CHANNEL_QUESTIONS: u64 = 32768;
 
 #[cfg(test)]
 mod curated_usage_tests {
@@ -109,6 +110,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_CURATED_USAGE
             | CAP_CHANNEL_ATTACHMENT_SPANS
             | CAP_CHANNEL_AGENT_POST_DEFAULTS
+            | CAP_CHANNEL_QUESTIONS
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -284,7 +286,12 @@ fn post_capabilities(post: g::ChannelPostRef<'_>) -> u64 {
     } else {
         CAP_CHANNEL_ATTACHMENT_SPANS
     };
-    source | reply_ack | spans
+    let questions = if matches!(post.questions(), Ok(None)) {
+        0
+    } else {
+        CAP_CHANNEL_QUESTIONS
+    };
+    source | reply_ack | spans | questions
 }
 
 /// Read one owned payload after admitting its header; reject truncation or allocation failure.
@@ -300,7 +307,7 @@ pub fn read_frame(reader: &mut impl Read, expected: Kind, max: usize) -> Result<
     Ok(payload)
 }
 /// Write a native header and payload without flushing or validating the payload's contents.
-/// Channel post requests declare required source and reply acknowledgment semantics in the header.
+/// Channel post requests declare the optional semantics they require in the header.
 /// An I/O error may follow a partial write and does not establish safe replay.
 pub fn write_frame(writer: &mut impl Write, kind: Kind, payload: &[u8]) -> Result<()> {
     writer.write_all(&header(kind, payload)?)?;

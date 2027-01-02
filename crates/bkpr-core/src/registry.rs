@@ -1366,7 +1366,8 @@ impl Registry {
             | ChannelRequest::UserRoster { .. }
             | ChannelRequest::Post { .. }
             | ChannelRequest::PostUser { .. }
-            | ChannelRequest::PostUserWithCoordinator { .. } => true,
+            | ChannelRequest::PostUserWithCoordinator { .. }
+            | ChannelRequest::ResolveQuestion { .. } => true,
             ChannelRequest::Create { members, .. }
             | ChannelRequest::SetMembership { members, .. } => !members.is_empty(),
             _ => false,

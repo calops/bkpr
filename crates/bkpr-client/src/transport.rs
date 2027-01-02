@@ -483,6 +483,7 @@ mod tests {
                         attachments: vec![],
                         source: None,
                         acknowledge_reply: false,
+                        questions: Vec::new(),
                     },
                 },
             },

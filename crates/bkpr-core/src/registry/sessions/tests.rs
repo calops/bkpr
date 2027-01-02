@@ -488,6 +488,7 @@ fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() 
             attachments: vec![attachment.id.clone()],
             source: None,
             acknowledge_reply: false,
+            questions: Vec::new(),
         },
     };
     lose_receipt(open(post.clone()));
@@ -499,6 +500,7 @@ fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() 
         receive(&mut open(ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             channel_id: channel,
             before: None,
             after: None,

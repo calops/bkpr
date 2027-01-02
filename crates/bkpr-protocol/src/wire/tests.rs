@@ -601,6 +601,7 @@ fn agent_channel_requests_append_ordinals_and_roundtrip() {
                         message_id: MessageId("source-message".into()),
                     })),
                     acknowledge_reply: true,
+                    questions: Vec::new(),
                 }),
             },
             17,
@@ -617,6 +618,7 @@ fn agent_channel_requests_append_ordinals_and_roundtrip() {
                 request: Box::new(ChannelRequest::History {
                     supports_attachment_spans: false,
                     supports_events: false,
+                    supports_questions: false,
                     channel_id: ChannelId("channel".into()),
                     before: None,
                     after: Some(0),

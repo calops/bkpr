@@ -13,6 +13,7 @@ impl Registry {
         ChannelRequest::Read {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             supports_file_attachments: true,
             channel_id: channel_id.clone(),
             message_id: message_id.clone(),
@@ -50,15 +51,7 @@ impl Registry {
             "direct recipient must be another exact live launch ID"
         );
         post.validate()?;
-        ensure!(
-            !post.text.contains(&launch.grant.token)
-                && !post.idempotency_key.contains(&launch.grant.token)
-                && post.source.as_ref().is_none_or(|source| {
-                    !source.channel_id.as_ref().contains(&launch.grant.token)
-                        && !source.message_id.as_ref().contains(&launch.grant.token)
-                }),
-            "channel post contains a private capability"
-        );
+        refuse_secret(launch, &post, "channel post")?;
         let response = self.inner.channels.post_direct(
             &|| !connected() || self.session_end_requested(),
             &|id| self.delivery_workspace_open(id),

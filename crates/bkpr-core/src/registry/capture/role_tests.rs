@@ -805,6 +805,7 @@ fn user_invites_add_exact_live_members_without_replacing_concurrent_edits() {
         after: Some(cursor),
         limit: 8,
         wait_ms: 2_000,
+        supports_questions: false,
     })
     .unwrap()
     else {
@@ -1124,6 +1125,7 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
     let ChannelResponse::Message { mut message } = request(ChannelRequest::Read {
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         channel_id: desk.clone(),
         message_id: admitted.id.clone(),
         supports_file_attachments: true,

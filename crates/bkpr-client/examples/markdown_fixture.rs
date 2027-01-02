@@ -94,6 +94,7 @@ fn seed(endpoint: &Endpoint, workspace: String, images: &[String]) -> Result<ser
                 mention_spans: Vec::new(),
                 source: None,
                 acknowledge_reply: false,
+                questions: Vec::new(),
             },
         },
     )?;

@@ -113,8 +113,10 @@ impl Authority {
         }
         let _active = self.calls.track(&stream)?;
         drop(selected);
+        let asks = super::super::agent::needs_question_support(&request);
         bkpr_client::transport::checked_stream_payload(&mut stream, self.operation(request))
             .map_err(|error| super::super::sanitize_request_error(error, &self.token))
+            .map_err(|error| super::super::agent::explain_question_support(asks, error))
     }
 
     fn open_native(&self, response_seconds: u64) -> Result<UnixStream> {

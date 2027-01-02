@@ -375,7 +375,8 @@ enum WakePolicy : ubyte { All, AddressedOrAll, AddressedOnly, None, CoordinatorF
 enum ParticipantKind : ubyte { User, Agent, System }
 enum PostIntent : ubyte { Note, Question, Report }
 enum AttachmentMediaType : ubyte { Png, File }
-enum ChannelChangeKind : ubyte { Post, Settings, Membership, ReadPosition }
+enum ChannelChangeKind : ubyte { Post, Settings, Membership, ReadPosition, Question }
+enum QuestionKind : ubyte { One, Many, YesNo, Text }
 enum ChannelSubscriptionStatus : ubyte { Unspecified, Active, Closed }
 table ChannelSettings {
   user_wake:WakePolicy;
@@ -394,6 +395,24 @@ table ChannelAttachmentSpan {
   end:uint;
   attachment_id:string (required);
 }
+table QuestionOption {
+  label:string (required);
+  detail:string;
+}
+table Question {
+  id:string (required);
+  ask:string (required);
+  kind:QuestionKind;
+  options:[QuestionOption];
+  other:bool = true;
+  optional:bool;
+}
+table QuestionAnswer {
+  question_id:string (required);
+  selected:[string];
+  other:string;
+  text:string;
+}
 table ChannelPost {
   idempotency_key:string (required);
   text:string (required);
@@ -405,6 +424,7 @@ table ChannelPost {
   source:ChannelSource;
   acknowledge_reply:bool;
   attachment_spans:[ChannelAttachmentSpan];
+  questions:[Question];
 }
 table ChannelCursor { channel_id:string (required); sequence:ulong; }
 table ChannelRequestList {
@@ -445,6 +465,7 @@ table ChannelRequestHistory {
   supports_file_attachments:bool;
   supports_attachment_spans:bool;
   supports_events:bool;
+  supports_questions:bool;
 }
 table ChannelRequestRead {
   channel_id:string (required);
@@ -452,6 +473,7 @@ table ChannelRequestRead {
   supports_file_attachments:bool;
   supports_attachment_spans:bool;
   supports_events:bool;
+  supports_questions:bool;
 }
 table ChannelRequestMarkRead { channel_id:string (required); through:ulong; }
 table ChannelRequestSubscribe {
@@ -459,6 +481,7 @@ table ChannelRequestSubscribe {
   after:ChannelCursor;
   limit:ushort;
   wait_ms:uint;
+  supports_questions:bool;
 }
 table ChannelRequestUploadAttachment {
   channel_id:string (required);
@@ -545,6 +568,16 @@ table ChannelRequestReadFile {
   channel_id:string (required);
   attachment_id:string (required);
 }
+table QuestionActionAnswer { answers:[QuestionAnswer] (required); }
+table QuestionActionDismiss {}
+table QuestionActionWithdraw { reason:string; }
+union QuestionAction { QuestionActionAnswer, QuestionActionDismiss, QuestionActionWithdraw }
+table ChannelRequestResolveQuestion {
+  channel_id:string (required);
+  message_id:string (required);
+  idempotency_key:string (required);
+  action:QuestionAction (required);
+}
 union ChannelRequest {
   ChannelRequestList,
   ChannelRequestListMembers,
@@ -570,7 +603,8 @@ union ChannelRequest {
   ChannelRequestBeginFile,
   ChannelRequestFileStatus,
   ChannelRequestReadFile,
-  ChannelRequestGetAttachmentThumbnail
+  ChannelRequestGetAttachmentThumbnail,
+  ChannelRequestResolveQuestion
 }
 table OperationChannels {
   request:ChannelRequest (required);
@@ -1168,6 +1202,12 @@ table ChannelParticipant {
   kind:ParticipantKind;
   display_name:string (required);
 }
+table OpenQuestions {
+  count:uint;
+  oldest:string (required);
+  oldest_sequence:ulong;
+  needs_attention:bool;
+}
 table ChannelSummary {
   id:string (required);
   workspace_id:string (required);
@@ -1180,6 +1220,8 @@ table ChannelSummary {
   direct:bool;
   role_thread:RoleThread;
   unread_attention_count:uint;
+  open_questions:OpenQuestions;
+  question_change:ulong;
 }
 table ChannelEvent {
   kind:string (required);
@@ -1201,7 +1243,7 @@ table ChannelMessageSummary {
   coordinator_addressee:ChannelParticipant;
   event:ChannelEvent;
 }
-table ChannelChange { sequence:ulong; kind:ChannelChangeKind; }
+table ChannelChange { sequence:ulong; kind:ChannelChangeKind; message_id:string; }
 table AttachmentFile {
   session_id:string (required);
   host_path:[ubyte] (required);
@@ -1217,6 +1259,28 @@ table AttachmentDescriptor {
   byte_len:uint;
   file:AttachmentFile;
 }
+table QuestionStateOpen {}
+table QuestionStateAnswered {
+  answer_id:string (required);
+  at_ms:ulong;
+  answers:[QuestionAnswer] (required);
+}
+table QuestionStateDismissed { at_ms:ulong; }
+table QuestionStateWithdrawn { at_ms:ulong; reason:string; }
+union QuestionState { QuestionStateOpen, QuestionStateAnswered, QuestionStateDismissed, QuestionStateWithdrawn }
+table QuestionForm {
+  questions:[Question] (required);
+  fallback_start:uint;
+  state:QuestionState (required);
+  revision:ulong;
+  author_departed:bool;
+}
+table AnsweredQuestion {
+  question:string (required);
+  question_sequence:ulong;
+  asker:ChannelParticipant (required);
+  answers:[QuestionAnswer] (required);
+}
 table ChannelMessage {
   message:ChannelMessageSummary (required);
   text:string (required);
@@ -1225,6 +1289,8 @@ table ChannelMessage {
   attachment_spans:[ChannelAttachmentSpan];
   author_harness:HarnessKind = null;
   author_model:HarnessModel;
+  question_form:QuestionForm;
+  question_answer:AnsweredQuestion;
 }
 table ChannelResponseListed {
   channels:[ChannelSummary] (required);
@@ -1262,6 +1328,15 @@ table ChannelResponseChanges {
   changes:[ChannelChange] (required);
   more:bool;
   status:ChannelSubscriptionStatus;
+}
+table ChannelResponseQuestionResolved {
+  channel_id:string (required);
+  message_id:string (required);
+  accepted:bool;
+  state:QuestionState (required);
+  revision:ulong;
+  author_departed:bool;
+  wake_count:uint;
 }
 table ChannelResponseAttachmentThumbnail {
   attachment_id:string (required);
@@ -1327,7 +1402,8 @@ union ChannelResponse {
   ChannelResponseCatalogReset,
   ChannelResponseUserRoster,
   ChannelResponseAttachmentResolved,
-  ChannelResponseAttachmentThumbnail
+  ChannelResponseAttachmentThumbnail,
+  ChannelResponseQuestionResolved
 }
 table ChannelPayload { response:ChannelResponse (required); }
 table RoleAttribution { role:WorkspaceRole = Coordinator; grant_id:string (required); }

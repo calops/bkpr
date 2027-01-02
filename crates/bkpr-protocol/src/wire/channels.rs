@@ -8,6 +8,8 @@ use crate::channels::*;
 use anyhow::{Result, ensure};
 use planus::{Builder, Offset, UnionOffset, Vector};
 
+mod questions;
+
 macro_rules! wire_enum {
     ($name:ident { $($case:ident),+ $(,)? }) => {
         impl From<$name> for g::$name {
@@ -49,7 +51,14 @@ wire_enum!(ChannelChangeKind {
     Post,
     Settings,
     Membership,
-    ReadPosition
+    ReadPosition,
+    Question
+});
+wire_enum!(QuestionKind {
+    One,
+    Many,
+    YesNo,
+    Text
 });
 
 pub(super) fn read_operation(
@@ -242,6 +251,7 @@ pub(super) fn write_request(
             supports_file_attachments,
             supports_attachment_spans,
             supports_events,
+            supports_questions,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let before = write_optional_sequence(b, *before, budget, depth)?;
@@ -255,6 +265,7 @@ pub(super) fn write_request(
                 *supports_file_attachments,
                 *supports_attachment_spans,
                 *supports_events,
+                *supports_questions,
             );
             G::create_channel_request_history(b, offset)
         }
@@ -264,6 +275,7 @@ pub(super) fn write_request(
             supports_file_attachments,
             supports_attachment_spans,
             supports_events,
+            supports_questions,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let message = write_text(b, message_id.as_ref(), budget)?;
@@ -274,6 +286,7 @@ pub(super) fn write_request(
                 *supports_file_attachments,
                 *supports_attachment_spans,
                 *supports_events,
+                *supports_questions,
             );
             G::create_channel_request_read(b, offset)
         }
@@ -290,13 +303,21 @@ pub(super) fn write_request(
             after,
             limit,
             wait_ms,
+            supports_questions,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let after = after
                 .as_ref()
                 .map(|value| write_cursor(b, value, budget, depth))
                 .transpose()?;
-            let offset = g::ChannelRequestSubscribe::create(b, channel, after, *limit, *wait_ms);
+            let offset = g::ChannelRequestSubscribe::create(
+                b,
+                channel,
+                after,
+                *limit,
+                *wait_ms,
+                *supports_questions,
+            );
             G::create_channel_request_subscribe(b, offset)
         }
         ChannelRequest::UploadAttachment { channel_id, upload } => {
@@ -321,6 +342,19 @@ pub(super) fn write_request(
             let attachment = write_text(b, attachment_id.as_ref(), budget)?;
             let offset = g::ChannelRequestGetAttachmentThumbnail::create(b, channel, attachment);
             G::create_channel_request_get_attachment_thumbnail(b, offset)
+        }
+        ChannelRequest::ResolveQuestion {
+            channel_id,
+            message_id,
+            idempotency_key,
+            action,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let message = write_text(b, message_id.as_ref(), budget)?;
+            let key = write_text(b, idempotency_key, budget)?;
+            let action = questions::write_action(b, action, budget, depth)?;
+            let offset = g::ChannelRequestResolveQuestion::create(b, channel, message, key, action);
+            G::create_channel_request_resolve_question(b, offset)
         }
         ChannelRequest::GetAttachment {
             channel_id,
@@ -481,6 +515,7 @@ pub(super) fn read_request(
             supports_file_attachments: v.supports_file_attachments()?,
             supports_attachment_spans: v.supports_attachment_spans()?,
             supports_events: v.supports_events()?,
+            supports_questions: v.supports_questions()?,
         },
         R::ChannelRequestRead(v) => ChannelRequest::Read {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
@@ -488,6 +523,7 @@ pub(super) fn read_request(
             supports_file_attachments: v.supports_file_attachments()?,
             supports_attachment_spans: v.supports_attachment_spans()?,
             supports_events: v.supports_events()?,
+            supports_questions: v.supports_questions()?,
         },
         R::ChannelRequestMarkRead(v) => ChannelRequest::MarkRead {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
@@ -501,6 +537,7 @@ pub(super) fn read_request(
                 .transpose()?,
             limit: v.limit()?,
             wait_ms: v.wait_ms()?,
+            supports_questions: v.supports_questions()?,
         },
         R::ChannelRequestUploadAttachment(v) => {
             let channel_id = ChannelId(read_id(v.channel_id()?, budget)?);
@@ -522,6 +559,12 @@ pub(super) fn read_request(
         R::ChannelRequestGetAttachmentThumbnail(v) => ChannelRequest::GetAttachmentThumbnail {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
             attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
+        },
+        R::ChannelRequestResolveQuestion(v) => ChannelRequest::ResolveQuestion {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            message_id: MessageId(read_id(v.message_id()?, budget)?),
+            idempotency_key: read_id(v.idempotency_key()?, budget)?,
+            action: questions::read_action(v.action()?, budget, depth)?,
         },
         R::ChannelRequestGetAttachment(v) => ChannelRequest::GetAttachment {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
@@ -732,6 +775,10 @@ pub(super) fn write_response(
             let offset = g::ChannelResponseAttachmentThumbnail::create(b, id, bytes);
             G::create_channel_response_attachment_thumbnail(b, offset)
         }
+        ChannelResponse::QuestionResolved { receipt } => {
+            let offset = questions::write_receipt(b, receipt, budget, 1)?;
+            G::create_channel_response_question_resolved(b, offset)
+        }
         ChannelResponse::AttachmentUploaded { attachment } => {
             valid_png_attachment(attachment.media_type)?;
             let attachment = write_descriptor(b, attachment, budget, 1)?;
@@ -896,6 +943,9 @@ pub(super) fn read_response(
                 status,
             }
         }
+        R::ChannelResponseQuestionResolved(v) => ChannelResponse::QuestionResolved {
+            receipt: questions::read_receipt(v, budget, 1)?,
+        },
         R::ChannelResponseAttachmentUploaded(v) => {
             let attachment = read_descriptor(v.attachment()?, budget, 1)?;
             valid_png_attachment(attachment.media_type)?;
@@ -984,6 +1034,9 @@ pub(super) fn write_post(
         })
         .transpose()?;
     let attachment_spans = write_attachment_spans(b, &value.attachment_spans, budget, depth)?;
+    let questions = (!value.questions.is_empty())
+        .then(|| questions::write_questions(b, &value.questions, budget, depth + 1))
+        .transpose()?;
     Ok(g::ChannelPost::create(
         b,
         key,
@@ -996,6 +1049,7 @@ pub(super) fn write_post(
         source,
         value.acknowledge_reply,
         attachment_spans,
+        questions,
     ))
 }
 
@@ -1014,6 +1068,11 @@ pub(super) fn read_post(
         attachments: read_ids(v.attachments()?, MAX_ATTACHMENTS, AttachmentId, budget)?,
         source: read_source(v.source()?, budget, depth + 1)?,
         acknowledge_reply: v.acknowledge_reply()?,
+        questions: v
+            .questions()?
+            .map(|values| questions::read_questions(values, budget, depth + 1))
+            .transpose()?
+            .unwrap_or_default(),
         attachment_spans: read_attachment_spans(v.attachment_spans()?, budget, depth)?,
         mention_spans: v
             .mention_spans()?
@@ -1135,6 +1194,11 @@ fn write_summary(
             ))
         })
         .transpose()?;
+    let open_questions = value
+        .open_questions
+        .as_ref()
+        .map(|open| questions::write_open(b, open, value.last_sequence, budget, depth + 1))
+        .transpose()?;
     Ok(g::ChannelSummary::create(
         b,
         id,
@@ -1148,6 +1212,8 @@ fn write_summary(
         value.direct,
         role_thread,
         value.unread_attention_count,
+        open_questions,
+        value.question_change,
     ))
 }
 
@@ -1209,6 +1275,11 @@ fn read_summary(
             })
             .transpose()?,
         unread_attention_count,
+        open_questions: v
+            .open_questions()?
+            .map(|open| questions::read_open(open, last_sequence, budget, depth + 1))
+            .transpose()?,
+        question_change: v.question_change()?,
     })
 }
 
@@ -1383,6 +1454,7 @@ fn write_renderable_message(
 ) -> Result<Offset<g::ChannelMessage>> {
     budget.node(depth)?;
     value.validate_attachments()?;
+    value.validate_questions()?;
     validate_retained_body(&value.text)?;
     let message = write_message(b, &value.message, Some(&value.text), budget, depth + 1)?;
     let text = write_text(b, &value.text, budget)?;
@@ -1397,6 +1469,16 @@ fn write_renderable_message(
         .transpose()?;
     let spans = write_attachment_spans(b, &value.attachment_spans, budget, depth)?;
     let model = write_model(b, value.author_model.as_deref(), budget, depth + 1)?;
+    let form = value
+        .question_form
+        .as_deref()
+        .map(|form| questions::write_form(b, form, budget, depth + 1))
+        .transpose()?;
+    let answer = value
+        .question_answer
+        .as_deref()
+        .map(|answer| questions::write_answered(b, answer, budget, depth + 1))
+        .transpose()?;
     Ok(g::ChannelMessage::create(
         b,
         message,
@@ -1406,6 +1488,8 @@ fn write_renderable_message(
         spans,
         value.author_harness.map(write_harness_kind),
         model,
+        form,
+        answer,
     ))
 }
 
@@ -1430,8 +1514,17 @@ fn read_renderable_message(
             .transpose()?,
         author_harness: v.author_harness()?.map(read_harness_kind),
         author_model: read_model(v.author_model()?, budget, depth + 1)?.map(Into::into),
+        question_form: v
+            .question_form()?
+            .map(|form| questions::read_form(form, budget, depth + 1).map(Box::new))
+            .transpose()?,
+        question_answer: v
+            .question_answer()?
+            .map(|answer| questions::read_answered(answer, budget, depth + 1).map(Box::new))
+            .transpose()?,
     };
     message.validate_attachments()?;
+    message.validate_questions()?;
     validate_renderable_attribution(&message)?;
     Ok(message)
 }
@@ -1789,11 +1882,13 @@ fn write_change(
     depth: usize,
 ) -> Result<Offset<g::ChannelChange>> {
     budget.node(depth)?;
-    ensure!(value.sequence > 0, "zero channel change sequence");
+    value.validate()?;
+    let message = write_optional_id(b, value.message_id.as_ref(), budget)?;
     Ok(g::ChannelChange::create(
         b,
         value.sequence,
         g::ChannelChangeKind::from(value.kind),
+        message,
     ))
 }
 
@@ -1803,12 +1898,13 @@ fn read_change(
     depth: usize,
 ) -> Result<ChannelChange> {
     budget.node(depth)?;
-    let sequence = v.sequence()?;
-    ensure!(sequence > 0, "zero channel change sequence");
-    Ok(ChannelChange {
-        sequence,
+    let change = ChannelChange {
+        sequence: v.sequence()?,
         kind: v.kind()?.into(),
-    })
+        message_id: read_optional_id(v.message_id()?, MessageId, budget)?,
+    };
+    change.validate()?;
+    Ok(change)
 }
 
 fn write_descriptor(

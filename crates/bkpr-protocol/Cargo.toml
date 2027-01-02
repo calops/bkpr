@@ -24,3 +24,4 @@ base64 = "0.22"
 sha2 = "0.10"
 png.workspace = true
 flate2.workspace = true
+icu_properties = "2.1"

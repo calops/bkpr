@@ -92,6 +92,18 @@ pub(crate) struct WakeTarget<'a> {
     addressed: bool,
 }
 
+impl<'a> WakeTarget<'a> {
+    /// Address one live agent, if it has a launch to wake.
+    fn addressed(entry: &'a WorkspaceParticipant) -> Option<Self> {
+        Some(Self {
+            launch: entry.launch_id.as_deref()?,
+            binding: entry.binding_revision,
+            participant: entry.actor.id.as_ref(),
+            addressed: true,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ChannelRecipient<'a> {
     pub(crate) launch: &'a str,
@@ -396,6 +408,7 @@ struct Subscription {
     after: Option<ChannelCursor>,
     limit: u16,
     deadline: Instant,
+    supports_questions: bool,
 }
 
 impl ChannelEngine {
@@ -510,6 +523,7 @@ impl ChannelEngine {
             after,
             limit,
             wait_ms,
+            supports_questions,
         } = request
         {
             let started = Instant::now();
@@ -527,6 +541,7 @@ impl ChannelEngine {
                         after,
                         limit,
                         deadline,
+                        supports_questions,
                     },
                     |workspace| admit(workspace, RosterScope::Workspace),
                     workspace_open,
@@ -921,6 +936,21 @@ impl ChannelEngine {
             }
             store.retirement_epoch = epoch;
         }
+        self.flush_departed_askers(store)
+    }
+
+    /// Record which launches with answerable questions have ended. Unlike wake work,
+    /// this is user-visible catalog state.
+    fn flush_departed_askers(&self, store: &mut store::Store) -> Result<()> {
+        let epoch = self.retirement_epoch.load(Ordering::Acquire);
+        if store.asker_epoch != epoch {
+            if let Some(active) = self.launch_active.get()
+                && store.retire_askers(active.as_ref())?
+            {
+                self.invalidate();
+            }
+            store.asker_epoch = epoch;
+        }
         Ok(())
     }
 
@@ -1028,6 +1058,7 @@ impl ChannelEngine {
                 store.sync_catalog(workspaces()?, actor_id)?;
                 store.catalog_epoch = Some(epoch);
             }
+            self.flush_departed_askers(store)?;
             let page = store.read_catalog(read, actor_id, limit)?;
             drop(writer);
             ensure!(!cancelled(), "channel catalog request disconnected");
@@ -1092,6 +1123,7 @@ impl ChannelEngine {
             after,
             limit,
             deadline,
+            supports_questions,
         } = subscription;
         let supplied = after.map(|cursor| cursor.sequence);
         let mut after = supplied;
@@ -1115,7 +1147,14 @@ impl ChannelEngine {
                     }
                 };
             let result = writer.run(&workspace_open, |store| {
-                store.changes(&channel_id, after, limit, &admit, caller_workspace)
+                store.changes(
+                    &channel_id,
+                    after,
+                    limit,
+                    supports_questions,
+                    &admit,
+                    caller_workspace,
+                )
             });
             drop(writer);
             let (sequence, changes, more, open) = match result {
@@ -1308,11 +1347,11 @@ impl StoreGuard<'_> {
     ) -> Result<T> {
         let store = self.store.as_mut().unwrap();
         self.engine.flush_retirements(store, workspace_open)?;
-        let before = store.retirement_epoch;
+        let before = (store.retirement_epoch, store.asker_epoch);
         let result = operation(store);
         // Admission can freeze recipients before retirement, and the capacity check
         // can consume the retirement epoch before inserting that post's work.
-        store.retirement_epoch = before;
+        (store.retirement_epoch, store.asker_epoch) = before;
         if self
             .engine
             .flush_retirements(store, workspace_open)

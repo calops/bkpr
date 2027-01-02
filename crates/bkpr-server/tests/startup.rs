@@ -2161,6 +2161,7 @@ fn channel_history_reopens_on_the_same_session_only() {
             attachments: vec![],
             source: None,
             acknowledge_reply: false,
+            questions: Vec::new(),
         },
     };
     let receipt = send(&endpoint.socket, &authority, post.clone());
@@ -2175,6 +2176,7 @@ fn channel_history_reopens_on_the_same_session_only() {
         ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             supports_file_attachments: true,
             channel_id: channel.id.clone(),
             before: None,
@@ -2203,6 +2205,7 @@ fn channel_history_reopens_on_the_same_session_only() {
                 after: Some(cursor),
                 limit: 8,
                 wait_ms: 0,
+                supports_questions: false,
             }
         ),
         ChannelResponse::Changes {
@@ -2213,6 +2216,7 @@ fn channel_history_reopens_on_the_same_session_only() {
     let read = ChannelRequest::Read {
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         supports_file_attachments: true,
         channel_id: channel.id,
         message_id: message.id.clone(),

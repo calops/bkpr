@@ -142,6 +142,8 @@ pub(super) fn read_request<'a>(
 }
 
 type NativeRequest<'a> = (Request, wire::ReplySupport, BufferReservation<'a>);
+// One value per connection, moved straight into dispatch: boxing would add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Incoming<'a> {
     Native(Result<NativeRequest<'a>>),
     Administration(

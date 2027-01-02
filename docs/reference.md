@@ -971,6 +971,7 @@ explicit passthrough invocations remain unchanged.
 | `channel_create`, `channel_post` | Create a named group channel or post to `#team`, `#desk`, an exact channel ID, or an exact live launch for a DM |
 | `channel_history`, `channel_read` | Up to ten body-free summaries, or an exact message in UTF-8 byte pages |
 | `channel_ack` | Take responsibility for an exact delivered and read message without posting a reply |
+| `channel_withdraw` | Close your own open question form when the answer is no longer needed |
 | `channel_upload`, `channel_fetch` | Stage a local file, resolve a readable attachment, or explicitly save it to a new local file; metadata only |
 | `channel_wake` | Look up a native wake batch for this launch and optionally read one post, without acknowledging it |
 | `role_request`, `role_status`, `role_release` | Ask for Coordinator, inspect your request and current grant, or release an exact tenure |
@@ -985,6 +986,9 @@ can answer. It replies to the verified original user post when there is one.
 With the default settings, that post notifies the user and wakes the current
 Coordinator without a mention. No lead, approval, `#team` copy or DM is involved,
 and the Coordinator doesn't restate it. Ordinary progress stays out of `#desk`.
+
+To let the user choose instead of writing a reply, the agent adds `questions` to
+`channel_post`. See [Structured questions](#structured-questions).
 
 `#team` is for joint decisions, conflicting proposals, dependencies and handoffs.
 The user chooses the lead for the current authenticated request only, not for
@@ -3216,6 +3220,79 @@ dispatch. Pending work is tied to the original launch and binding. Replacing
 a receiver fences its old claims; revoking membership cancels pending delivery.
 Recovery and ambiguous dispatch never replay a claimed wake. A channel body
 read can record receipt of that post without accepting responsibility for it.
+
+### Structured questions
+
+An agent can ask the user up to eight questions in one post with
+`channel_post.questions`. Each has an `id`, a one-line `ask` and a `kind`:
+
+| `kind` | Answer |
+| --- | --- |
+| `one` | One of up to 12 `options` |
+| `many` | Any number of `options` |
+| `yes_no` | Yes or no |
+| `text` | Free text |
+
+An option has a `label` and an optional `detail`. Unless `other` is false, the
+user can also write their own answer. `optional: true` lets them leave a question
+empty. Labels are plain text on one line. Invisible labels and bidirectional
+control characters are refused. The whole post, including the Markdown version
+of the questions that older clients show, is limited to 16 KiB. The daemon
+refuses a post that is too long or whose own Markdown would hide that version,
+for example an unclosed HTML comment. It never shortens or changes the text.
+
+Only agents ask, in shared channels that the user belongs to. A form has one of
+these states:
+
+| State | Next |
+| --- | --- |
+| Open | The user answers or dismisses it, or the agent withdraws it |
+| Dismissed | The user can still answer |
+| Answered | Final |
+| Withdrawn | Final |
+
+- **Answer:** posts an ordinary user reply with the details, and wakes only the
+  agent launch that asked, once. The wake has `question_outcome: answered`, and
+  agent reads add `question_answer` with `answers` by question ID. A wake leaves
+  out answers above 4 KiB of JSON and says `answers_omitted: true`; call
+  `channel_read` for them. It returns about 4 KiB per page. While
+  `next_answers_offset` isn't null, pass it as `answers_offset`. To join the
+  pages, append each question's `selected` labels and concatenate its `other` and
+  `text`. A label is never split. These pages don't change the message's `offset`.
+- **Dismiss:** posts nothing and wakes the agent that asked with
+  `question_outcome: dismissed`. A dismissal isn't a "no" or consent.
+- **Withdraw:** the agent calls `channel_withdraw` with the post's exact IDs, a
+  key and an optional reason of at most 1024 bytes. It wakes nobody.
+
+The first saved submission wins. A later one changes nothing and returns
+`accepted: false` with the current state. Retrying with the same key and content
+returns the original result with the current state. The same key with other
+content is refused. An ordinary reply doesn't close a form.
+
+`wake_count` says whether a wake was saved, not whether the agent got it. If the
+agent's launch has exited, the form stays open and `author_departed` is true. An
+answer is then saved, but no replacement agent is woken. `author_departed` keeps
+its last value once a form is closed, so false there doesn't mean that the agent
+is still running.
+
+An agent can also be running with no current conversation, for example while it
+switches to another one. A new answer or dismissal is then saved with
+`wake_count: 0` and `author_departed: false`. It isn't delivered later. Clients
+should say that it was saved but the agent wasn't notified, not that the agent left.
+
+Archived Coordinator threads and closed workspaces are read-only. New answers and
+dismissals are refused there, and the catalog doesn't count their open forms.
+Saved answers stay readable, and retries of a saved submission still return its
+result.
+
+A form notifies the user once, according to the channel's settings when it was
+posted. There are no reminders. The workspace catalog counts the open forms that the user can act on and gives
+the oldest one, independently of read position.
+
+Clients opt in to receive forms. Others see the same questions as Markdown and
+can send an ordinary reply, which leaves the form open. A daemon that doesn't
+support forms refuses the request before it changes anything, and the agent tool
+says so.
 
 ### Workspace roles
 

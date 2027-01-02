@@ -122,6 +122,7 @@ fn draft(key: &str) -> ChannelPost {
         attachments: Vec::new(),
         source: None,
         acknowledge_reply: false,
+        questions: Vec::new(),
     }
 }
 fn send(to: &CaptureGrant, key: &str) -> AgentRequest {

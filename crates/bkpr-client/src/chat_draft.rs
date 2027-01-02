@@ -896,6 +896,7 @@ impl Draft {
             attachments: Vec::new(),
             source: None,
             acknowledge_reply: false,
+            questions: Vec::new(),
         };
         Ok(match coordinator_grant_id {
             Some(grant) => ChannelRequest::PostUserWithCoordinator {

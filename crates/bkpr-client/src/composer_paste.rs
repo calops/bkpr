@@ -985,6 +985,8 @@ mod tests {
                             direct: false,
                             role_thread: None,
                             unread_attention_count: 0,
+                            open_questions: None,
+                            question_change: 0,
                         },
                     )
                 })

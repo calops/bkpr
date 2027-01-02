@@ -748,6 +748,7 @@ fn post_and_read(
                     attachments: vec![attachment.id.clone()],
                     source: None,
                     acknowledge_reply: false,
+                    questions: Vec::new(),
                 },
                 bindings: Vec::new(),
             },
@@ -768,6 +769,7 @@ fn post_and_read(
             ChannelRequest::Read {
                 supports_attachment_spans: false,
                 supports_events: false,
+                supports_questions: false,
                 channel_id: channel.clone(),
                 message_id: message.id.clone(),
                 supports_file_attachments: true,

@@ -1,6 +1,6 @@
 use super::{
     ChannelAccessLost, ChannelAuthority, ChannelId, MAX_PENDING, MessageId, MessagePage, Store,
-    params,
+    params, questions,
 };
 use crate::channels::{ChannelClaim, ChannelRecipient, ChannelWakeAccess};
 use anyhow::{Context, Result, ensure};
@@ -25,6 +25,8 @@ struct WakePost<'a> {
     page: &'a MessagePage<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     author_mention_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question_outcome: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<MessagePage<'a>>,
 }
@@ -57,6 +59,10 @@ struct WakeItem {
     id: MessageId,
     sequence: u64,
     addressed: bool,
+    /// What this wake reports about the recipient's own questions, which may have
+    /// changed again since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question_outcome: Option<String>,
 }
 
 impl WakeItem {
@@ -65,6 +71,7 @@ impl WakeItem {
             id: MessageId(row.get(0)?),
             sequence: row.get(1)?,
             addressed: row.get(2)?,
+            question_outcome: row.get(3)?,
         })
     }
 }
@@ -160,7 +167,7 @@ impl Store {
         let tx = self.connection.transaction()?;
         let items = {
             let mut statement = tx.prepare(
-                "SELECT message_id,channel_sequence,addressed FROM notification_work
+                "SELECT message_id,channel_sequence,addressed,question_outcome FROM notification_work
                    WHERE pending=1 AND launch_id=?1 AND binding_revision=?2 AND participant_id=?3 AND channel_id=?4
                    ORDER BY channel_sequence LIMIT ?5",
             )?;
@@ -298,7 +305,8 @@ impl Store {
         // records aren't rewritten by archival.
         let (channel, authority) = self.access(&channel_id, &access, caller_workspace)?;
         let mut statement = self.connection.prepare(
-            "SELECT w.message_id,p.sequence,w.addressed FROM notification_work w JOIN posts p ON p.id=w.message_id
+            "SELECT w.message_id,p.sequence,w.addressed,w.question_outcome
+               FROM notification_work w JOIN posts p ON p.id=w.message_id
                WHERE w.batch_id=?1 ORDER BY p.sequence LIMIT ?2",
         )?;
         let messages = statement
@@ -321,7 +329,8 @@ impl Store {
         if let (Some(maximum), Some(id)) = (maximum, selected) {
             let workspace = channel.delegation_workspace(&authority, caller_workspace);
             let result =
-                self.with_message_page(&wake.channel_id, id, workspace, 0, maximum, |page| {
+                self.with_message_page(&wake.channel_id, id, workspace, 0, maximum, |mut page| {
+                    questions::bound_wake_answer(&mut page.question_answer)?;
                     let author = &page.message.author;
                     let author_mention_id = if author.kind == ParticipantKind::Agent
                         && author.id.as_ref() != recipient.participant
@@ -340,6 +349,10 @@ impl Store {
                             Some(WakePost {
                                 page: &page,
                                 author_mention_id: author_mention_id.as_deref(),
+                                question_outcome: messages
+                                    .iter()
+                                    .find(|item| item.id == *id)
+                                    .and_then(|item| item.question_outcome.as_deref()),
                                 source,
                             }),
                         )
@@ -382,6 +395,7 @@ impl Store {
             maximum,
             |mut page| {
                 page.message.source = None;
+                questions::bound_wake_answer(&mut page.question_answer)?;
                 project(Some(page))
             },
         )? {

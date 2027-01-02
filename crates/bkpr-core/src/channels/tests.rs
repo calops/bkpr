@@ -20,6 +20,9 @@ mod event_tests;
 #[path = "file_tests.rs"]
 mod file_tests;
 
+#[path = "question_tests.rs"]
+mod question_tests;
+
 #[path = "role_tests.rs"]
 mod role_tests;
 
@@ -401,6 +404,7 @@ fn post(key: &str) -> ChannelPost {
         attachments: Vec::new(),
         source: None,
         acknowledge_reply: false,
+        questions: Vec::new(),
     }
 }
 
@@ -434,6 +438,7 @@ fn messages(channel: &ChannelId, before: Option<u64>, limit: u16) -> ChannelRequ
     ChannelRequest::History {
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         supports_file_attachments: true,
         channel_id: channel.clone(),
         before,
@@ -530,6 +535,7 @@ fn author_harness_is_committed_with_its_post_without_changing_the_legacy_store()
             message_id: attributed.id.clone(),
             supports_attachment_spans: false,
             supports_events: true,
+            supports_questions: false,
             supports_file_attachments: true,
         })
         .unwrap()
@@ -572,6 +578,7 @@ fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
             supports_file_attachments: true,
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
         })
         .unwrap()
     else {
@@ -617,6 +624,7 @@ fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
                         supports_file_attachments: true,
                         supports_attachment_spans: false,
                         supports_events: false,
+                        supports_questions: false,
                     },
                     &|workspace| f.authority(&f.a, workspace),
                     offset,
@@ -664,6 +672,7 @@ fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
             supports_file_attachments: true,
             supports_attachment_spans,
             supports_events: false,
+            supports_questions: false,
         };
         let ChannelResponse::History {
             messages,
@@ -704,6 +713,7 @@ fn subscribe(
         }),
         limit,
         wait_ms,
+        supports_questions: false,
     }
 }
 
@@ -809,6 +819,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
                 supports_file_attachments: true,
                 supports_attachment_spans: false,
                 supports_events: false,
+                supports_questions: false,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -848,6 +859,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
                 supports_file_attachments: true,
                 supports_attachment_spans: false,
                 supports_events: false,
+                supports_questions: false,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -1869,6 +1881,7 @@ fn wake_claim_uses_oldest_channel_and_caps_each_batch_in_sequence_order() {
                 ChannelRequest::Read {
                     supports_attachment_spans: false,
                     supports_events: false,
+                    supports_questions: false,
                     supports_file_attachments: true,
                     channel_id: ChannelId("#desk".into()),
                     message_id: between.id.clone(),
@@ -2183,6 +2196,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
     let ChannelResponse::Message { message: actual } = run(ChannelRequest::Read {
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         message_id: message.id.clone(),
@@ -2516,6 +2530,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
     let response = run(ChannelRequest::Read {
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         supports_file_attachments: true,
         channel_id: id,
         message_id: message.id.clone(),
@@ -2785,7 +2800,8 @@ fn history_and_subscription_pages_are_bounded_resumable_and_actor_filtered() {
         (1..=5)
             .map(|sequence| ChannelChange {
                 sequence,
-                kind: ChannelChangeKind::Post
+                kind: ChannelChangeKind::Post,
+                message_id: None,
             })
             .collect::<Vec<_>>()
     );
@@ -2795,7 +2811,7 @@ fn history_and_subscription_pages_are_bounded_resumable_and_actor_filtered() {
         matches!(f.request(subscribe(&id, None, 2, 0)).unwrap(), ChannelResponse::Changes { cursor: ChannelCursor { sequence: 6, .. }, changes, .. } if changes.is_empty())
     );
     assert!(
-        matches!(f.as_actor(&f.a, subscribe(&id, Some(5), 2, 0)).unwrap(), ChannelResponse::Changes { changes, .. } if changes == [ChannelChange { sequence: 6, kind: ChannelChangeKind::ReadPosition }])
+        matches!(f.as_actor(&f.a, subscribe(&id, Some(5), 2, 0)).unwrap(), ChannelResponse::Changes { changes, .. } if changes == [ChannelChange { sequence: 6, kind: ChannelChangeKind::ReadPosition, message_id: None }])
     );
 }
 
@@ -2842,7 +2858,7 @@ fn subscription_commit_revocation_and_capacity_do_not_depend_on_slow_consumers()
             .unwrap()
             .unwrap();
         assert!(
-            matches!(response, ChannelResponse::Changes { changes, .. } if changes == [ChannelChange { sequence: 1, kind: ChannelChangeKind::Post }])
+            matches!(response, ChannelResponse::Changes { changes, .. } if changes == [ChannelChange { sequence: 1, kind: ChannelChangeKind::Post, message_id: None }])
         );
     });
     thread::scope(|scope| {
@@ -2888,7 +2904,7 @@ fn subscription_commit_revocation_and_capacity_do_not_depend_on_slow_consumers()
         }
     });
     assert!(
-        matches!(f.request(subscribe(&id, Some(1), 1, 0)).unwrap(), ChannelResponse::Changes { changes, .. } if changes == [ChannelChange { sequence: 2, kind: ChannelChangeKind::Membership }])
+        matches!(f.request(subscribe(&id, Some(1), 1, 0)).unwrap(), ChannelResponse::Changes { changes, .. } if changes == [ChannelChange { sequence: 2, kind: ChannelChangeKind::Membership, message_id: None }])
     );
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -3246,6 +3262,7 @@ fn body_budget_and_cursor_allow_contiguous_forward_catch_up() {
     let after = |after| ChannelRequest::History {
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -3296,7 +3313,8 @@ fn body_budget_and_cursor_allow_contiguous_forward_catch_up() {
             },
             changes: vec![ChannelChange {
                 sequence: count + 2,
-                kind: ChannelChangeKind::Post
+                kind: ChannelChangeKind::Post,
+                message_id: None,
             }],
             more: false,
             status: ChannelSubscriptionStatus::Active,
@@ -3342,6 +3360,7 @@ fn compact_history_pages_bound_serialized_mention_metadata() {
                     ChannelRequest::History {
                         supports_attachment_spans: false,
                         supports_events: false,
+                        supports_questions: false,
                         supports_file_attachments: true,
                         channel_id: id.clone(),
                         before: None,
@@ -3646,7 +3665,8 @@ fn workspace_close_wakes_subscription_and_archived_catchup_ends() {
                 },
                 changes: vec![ChannelChange {
                     sequence: from + 1,
-                    kind: ChannelChangeKind::Post
+                    kind: ChannelChangeKind::Post,
+                    message_id: None,
                 }],
                 more,
                 status,
@@ -5024,7 +5044,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             Ok((version, index))
         })
         .unwrap();
-    assert_eq!((version, index), (25, true));
+    assert_eq!((version, index), (26, true));
     assert_eq!(f.reply_ack_receipt_count(), 1);
     let snapshot_columns: i64 = f
         .engine
