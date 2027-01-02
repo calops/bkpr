@@ -557,11 +557,11 @@ impl Materials {
         } else {
             self.enabled[state as usize]
         };
-        place_row_face(graphics, frame, rect, style, base)
+        rect.height == 1 && place_control_face(graphics, frame, rect, style, base)
     }
 }
 
-pub(crate) fn place_row_face(
+pub(crate) fn place_control_face(
     graphics: &SvgGraphics,
     frame: &mut Frame,
     rect: Rect,
@@ -571,7 +571,7 @@ pub(crate) fn place_row_face(
     let [cw, ch] = [frame.size.cell_width, frame.size.cell_height].map(i64::from);
     if !graphics.is_enabled()
         || rect.width == 0
-        || rect.height != 1
+        || rect.height == 0
         || !(4..=512).contains(&cw)
         || !(6..=512).contains(&ch)
     {
@@ -581,7 +581,7 @@ pub(crate) fn place_row_face(
         i64::from(rect.x) * cw,
         i64::from(rect.y) * ch,
         (i64::from(rect.x) + i64::from(rect.width)) * cw,
-        (i64::from(rect.y) + 1) * ch,
+        (i64::from(rect.y) + i64::from(rect.height)) * ch,
     ];
     let clip_px = [left, top, right, bottom].map(|edge| edge as u32);
     // A one-cell face may need the full width to preserve the shared radius.

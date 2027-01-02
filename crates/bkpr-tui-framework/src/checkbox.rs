@@ -1,16 +1,30 @@
-//! Single-row checkbox presentation; the caller owns the checked value and activation.
+//! Single-row choice presentation; the caller owns the selected value and activation.
 use crate::{Rect, window, window::TextLine};
 
-/// A checkbox with an optional sanitized, single-line label.
+/// A checkbox or radio control with an optional sanitized, single-line label.
 pub struct Checkbox<'a> {
     checked: bool,
     label: &'a str,
+    radio: bool,
 }
 
 impl<'a> Checkbox<'a> {
     /// Borrow a label to place immediately after the check mark.
     pub fn new(checked: bool, label: &'a str) -> Self {
-        Self { checked, label }
+        Self {
+            checked,
+            label,
+            radio: false,
+        }
+    }
+
+    /// Borrow the label for an exclusive choice. The caller owns group selection.
+    pub fn radio(selected: bool, label: &'a str) -> Self {
+        Self {
+            checked: selected,
+            label,
+            radio: true,
+        }
     }
 
     /// Cell bounds of the mark, for an optional independent role span.
@@ -43,15 +57,19 @@ impl<'a> Checkbox<'a> {
     }
 
     fn marked_line(&self, rect: Rect, graphical: bool, right_pad: u16) -> TextLine {
-        let mark = if graphical {
-            if self.checked { " × " } else { " · " }
-        } else {
-            match (rect.width >= 3, self.checked) {
-                (true, true) => "[x]",
-                (true, false) => "[ ]",
-                (false, true) => "x",
-                (false, false) => "·",
-            }
+        let mark = match (self.radio, rect.width >= 3, graphical, self.checked) {
+            (true, true, true, true) => " ● ",
+            (true, true, true, false) => " ○ ",
+            (true, true, false, true) => "(●)",
+            (true, true, false, false) => "( )",
+            (true, false, _, true) => "●",
+            (true, false, _, false) => "○",
+            (false, true, true, true) => " × ",
+            (false, true, true, false) => " · ",
+            (false, true, false, true) => "[x]",
+            (false, true, false, false) => "[ ]",
+            (false, false, _, true) => "x",
+            (false, false, _, false) => "·",
         };
         let label = if rect.width > 4 + right_pad && !self.label.is_empty() {
             let mut label = String::with_capacity(mark.len() + 1 + self.label.len());

@@ -1,14 +1,17 @@
-//! Shared text geometry for single-row form faces.
+//! Shared form controls and geometry for modal and transcript presentation.
+
+mod inline;
+pub use inline::{Action, Inline, Interaction, Key, Pointer, Row, Viewport};
 
 use crate::{Rect, TextInput, window};
 use crate::{
-    button::place_row_face,
+    button::place_control_face,
     decoration::{DecorationKind, DecorationStyle},
     graphics::SvgGraphics,
 };
 use bkpr_protocol::Frame;
 
-/// Two below-text faces for a single-row recessed field. Focus changes the
+/// Two below-text faces for a recessed field. Focus changes the
 /// material, but pointer presses never move the face or reverse its bevel.
 pub struct RecessedFields([DecorationStyle; 2]);
 
@@ -41,7 +44,7 @@ impl RecessedFields {
         &self.0
     }
 
-    /// Place a field face inside its hit rectangle, reserving 64 placement IDs.
+    /// Place a single- or multirow field face inside its hit rectangle, reserving 64 placement IDs.
     /// Returns false when graphics are unavailable or geometry is too small.
     pub fn place(
         &self,
@@ -51,7 +54,7 @@ impl RecessedFields {
         focused: bool,
         base: u32,
     ) -> bool {
-        place_row_face(graphics, frame, rect, self.0[usize::from(focused)], base)
+        place_control_face(graphics, frame, rect, self.0[usize::from(focused)], base)
     }
 }
 
