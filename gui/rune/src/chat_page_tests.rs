@@ -807,6 +807,49 @@ fn a_model_change_gives_a_contiguous_post_its_own_author_header() {
     }
 }
 
+#[test]
+fn a_post_shows_what_surrounds_its_comments() {
+    let mut message = crate::fixtures::editorial_messages().remove(1);
+    message.text = [
+        "Visible **before** <!-- hidden inline --> and [after](https://example.test).",
+        "<!-- hidden block\n\n[hidden link](https://hidden.test) -->",
+        "- first <!-- hidden item -->\n- second",
+        "| Case | Result |\n| --- | --- |\n| <!-- hidden cell --> Retry | **Kept** |",
+        "`<!-- shown code -->`",
+        "```html\n<!-- shown fence -->\n```",
+        "Visible end.",
+    ]
+    .join("\n\n");
+    let mut stepper = chat_at_text_scale(390.0, 1.0, message);
+    capture_frame(&mut stepper, "BKPR_RUNE_COMMENT_PROOF", "chat-comments");
+
+    let shown = elements(&stepper);
+    let painted: Vec<_> = (shown.iter())
+        .filter(|element| !element.exiting && element.visible[2] > 0.0)
+        .filter_map(|element| element.text.as_deref())
+        .collect();
+    for part in [
+        "Visible before",
+        "after",
+        "first",
+        "second",
+        "Retry",
+        "Kept",
+        "<!-- shown code -->",
+        "<!-- shown fence -->",
+        "Visible end.",
+    ] {
+        assert!(
+            painted.iter().any(|text| text.contains(part)),
+            "{part}: {painted:?}"
+        );
+    }
+    assert!(
+        painted.iter().all(|text| !text.contains("hidden")),
+        "{painted:?}"
+    );
+}
+
 fn chat_at_text_scale(width: f32, scale: f32, message: MessageEntry) -> Stepper {
     let mut stepper = scene("chat", (width, 900.0), true, glass(false));
     record(&mut stepper);
