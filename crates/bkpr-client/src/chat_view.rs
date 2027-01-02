@@ -5402,7 +5402,15 @@ mod tests {
             message_id: target.id.clone(),
             accepted: true,
             state,
-            revision: chat.active.as_ref().unwrap().history.entries[0]
+            revision: chat
+                .active
+                .as_ref()
+                .unwrap()
+                .history
+                .entries
+                .iter()
+                .find(|entry| entry.sequence() == target.sequence)
+                .unwrap()
                 .message
                 .question_form
                 .as_ref()
@@ -5562,6 +5570,120 @@ mod tests {
             chat.key(&key("Enter"), false),
             Effect::Submit(JobKind::Send(_), _)
         ));
+    }
+
+    fn painted_button(chat: &Chat, caption: &str) -> (u16, u16) {
+        chat.surface()
+            .frame
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                row.cells
+                    .windows(caption.len())
+                    .position(|cells| {
+                        cells
+                            .iter()
+                            .zip(caption.bytes())
+                            .all(|(cell, byte)| cell.text.as_bytes() == [byte])
+                    })
+                    .map(|x| (x as u16, y as u16))
+            })
+            .unwrap_or_else(|| panic!("missing button {caption}"))
+    }
+
+    fn click_question(chat: &mut Chat, point: (u16, u16)) -> Effect {
+        use bkpr_protocol::MouseAction;
+        chat.observe_question_pointer(point);
+        let (handled, _) = chat.question_pointer(Some(point), MouseAction::Press, false);
+        assert!(handled);
+        chat.question_pointer(Some(point), MouseAction::Release, false)
+            .1
+    }
+
+    #[test]
+    fn a_reflowed_question_button_cannot_inherit_a_stationary_click() {
+        use bkpr_protocol::channels::QuestionAction;
+        let theme = Theme::default();
+        for tail in [true, false] {
+            let mut chat = Chat::default();
+            open_channel(&mut chat, if tail { 2 } else { 3 });
+            let mut preceding = attachment_post(1, &[]).message;
+            preceding.text = "Before the question.\n\n".repeat(32);
+            let mut asked = question_post(2, "Decision context");
+            let question = &mut asked.question_form.as_mut().unwrap().questions[0];
+            question.kind = QuestionKind::YesNo;
+            question.other = false;
+            let history = &mut chat.active.as_mut().unwrap().history;
+            history.entries = [preceding, asked]
+                .map(|message| Entry::new(CopyAction::Save, message))
+                .into();
+            if !tail {
+                let mut following = attachment_post(3, &[]).message;
+                following.text = "After the question.\n\n".repeat(32);
+                history
+                    .entries
+                    .push_back(Entry::new(CopyAction::Save, following));
+                history.pause_at(2, 3);
+            }
+            history.bytes = history
+                .entries
+                .iter()
+                .map(|entry| entry.message.content_bytes())
+                .sum();
+
+            let repaint = |chat: &mut Chat| {
+                paint_thread(chat, size(), &theme);
+                paint_plain_buttons(chat, &theme);
+            };
+            repaint(&mut chat);
+            let (dismiss, y) = painted_button(&chat, "[Dismiss]");
+            let dismiss_point = (dismiss + 3, y);
+            let dispatched = click_question(&mut chat, dismiss_point);
+            settle_question(&mut chat, dispatched, QuestionState::Dismissed { at_ms: 0 });
+            repaint(&mut chat);
+
+            let (reopen, new_y) = painted_button(&chat, "[Answer anyway]");
+            assert_eq!(y, new_y);
+            assert!((reopen..reopen + 15).contains(&dismiss_point.0));
+            for _ in 0..3 {
+                assert!(matches!(
+                    click_question(&mut chat, dismiss_point),
+                    Effect::None
+                ));
+                repaint(&mut chat);
+                assert!(chat_shows(&chat, "[Answer anyway]"));
+                assert!(!chat_shows(&chat, "[Yes]"));
+            }
+
+            let point = (reopen + 7, y);
+            assert!(matches!(click_question(&mut chat, point), Effect::None));
+            repaint(&mut chat);
+            let (yes, yes_y) = painted_button(&chat, "[Yes]");
+            let effect = if tail {
+                assert_eq!(y, yes_y);
+                assert!((yes..yes + 5).contains(&point.0));
+                for _ in 0..3 {
+                    assert!(matches!(click_question(&mut chat, point), Effect::None));
+                    repaint(&mut chat);
+                }
+                chat.observe_question_pointer((point.0 - 8, y));
+                click_question(&mut chat, point)
+            } else {
+                chat.key(&key("Enter"), false)
+            };
+            let Effect::Submit(
+                JobKind::QuestionResolve { .. },
+                Job::Request(ChannelRequest::ResolveQuestion {
+                    action: QuestionAction::Answer { answers },
+                    ..
+                }),
+            ) = effect
+            else {
+                panic!("a deliberate gesture must submit an answer");
+            };
+            assert_eq!(answers["place"].selected, ["Yes"]);
+        }
     }
 
     #[test]

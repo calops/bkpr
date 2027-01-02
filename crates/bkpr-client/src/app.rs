@@ -6923,6 +6923,7 @@ impl App {
             (event_button, action)
         });
         let point = (mouse.x, mouse.y);
+        self.chat.observe_question_pointer(point);
         if matches!(self.pointer_capture, Some(PointerCapture::Graphical)) {
             if !wheel {
                 self.last_button = button;

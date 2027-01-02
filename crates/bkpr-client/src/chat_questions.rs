@@ -45,6 +45,26 @@ pub(super) struct State {
     focus_epoch: u64,
     composer_guarded: bool,
     refocused_by_enter: bool,
+    transition_click: Option<TransitionClick>,
+}
+
+struct TransitionClick {
+    owner: u64,
+    sequence: u64,
+    point: (u16, u16),
+    from: Control,
+}
+
+impl TransitionClick {
+    fn blocks(&self, control: Control, instant: bool) -> bool {
+        match (self.from, control) {
+            (Control::Dismiss, Control::AnswerAnyway) | (Control::AnswerAnyway, Control::Send) => {
+                true
+            }
+            (Control::AnswerAnyway, Control::Choice(..)) => instant,
+            _ => false,
+        }
+    }
 }
 
 impl State {
@@ -1077,7 +1097,7 @@ impl Chat {
                         // Don't carry that activation across a change of controls.
                         self.questions.refocused_by_enter =
                             enter && matches!(selected, Control::AnswerAnyway | Control::Other(_));
-                        return self.activate_question(sequence, selected, read_only);
+                        return self.activate_question(sequence, selected, read_only, None);
                     }
                     return Effect::None;
                 }
@@ -1175,6 +1195,17 @@ impl Chat {
         self.reveal_question_focus(Some(Control::Input(index)), read_only);
     }
 
+    pub(in crate::app) fn observe_question_pointer(&mut self, point: (u16, u16)) {
+        if self
+            .questions
+            .transition_click
+            .as_ref()
+            .is_some_and(|click| click.point != point)
+        {
+            self.questions.transition_click = None;
+        }
+    }
+
     pub(in crate::app) fn question_pointer(
         &mut self,
         point: Option<(u16, u16)>,
@@ -1236,7 +1267,11 @@ impl Chat {
                 Effect::None
             }
             Some(form::Pointer::Activate(control)) => {
-                self.activate_question(sequence, control, read_only)
+                let origin = point.map(|(x, y)| {
+                    let outer = self.geometry();
+                    (outer.x + x, outer.y + y)
+                });
+                self.activate_question(sequence, control, read_only, origin)
             }
             _ => Effect::None,
         };
@@ -1244,7 +1279,13 @@ impl Chat {
         (true, effect)
     }
 
-    fn activate_question(&mut self, sequence: u64, control: Control, read_only: bool) -> Effect {
+    fn activate_question(
+        &mut self,
+        sequence: u64,
+        control: Control,
+        read_only: bool,
+        origin: Option<(u16, u16)>,
+    ) -> Effect {
         if !self.is_attending() || !self.may_write(read_only) {
             return Effect::None;
         }
@@ -1264,6 +1305,20 @@ impl Chat {
         let Some(form) = entry.message.question_form.as_ref() else {
             return Effect::None;
         };
+        if let Some(point) = origin
+            && self
+                .questions
+                .transition_click
+                .as_ref()
+                .is_some_and(|click| {
+                    click.point == point
+                        && click.owner == self.epoch
+                        && click.sequence == sequence
+                        && click.blocks(control, instant(form))
+                })
+        {
+            return Effect::None;
+        }
         let channel = active.id.clone();
         let target = Target {
             sequence,
@@ -1271,6 +1326,21 @@ impl Chat {
         };
         let draft = self.questions.edit(&channel, &target, form);
         let change = draft.activate(form, control);
+        if let Some(point) = origin
+            && matches!(
+                (&change, control),
+                (Change::FocusFirst, Control::AnswerAnyway) | (Change::Submit, Control::Dismiss)
+            )
+        {
+            // Terminal reports identify a cell, not a click count. Reflow may put
+            // the next action under that unmoved pointer, even after a receipt.
+            self.questions.transition_click = Some(TransitionClick {
+                owner: self.epoch,
+                sequence,
+                point,
+                from: control,
+            });
+        }
         self.redraw();
         match change {
             Change::None => Effect::None,
