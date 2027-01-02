@@ -4617,3 +4617,179 @@ fn a_reset_that_waits_to_be_compared_replaces_its_advisory() {
 fn a_reset_that_is_being_compared_replaces_its_advisory() {
     a_reset_accepted_before_the_commit(true);
 }
+
+#[test]
+fn an_agent_asks_and_hears_the_answer_through_its_authenticated_launch() {
+    use bkpr_protocol::channels::{
+        Question, QuestionAction, QuestionAnswer, QuestionKind, QuestionOption,
+    };
+
+    let root = private_root();
+    let (registry, _server, asker, other) = open_channel_pair(root.path());
+    let question = Question {
+        id: "place".into(),
+        ask: "Where should it go?".into(),
+        kind: QuestionKind::One,
+        options: vec![
+            QuestionOption {
+                label: "Above".into(),
+                detail: Some("Next to the draft".into()),
+            },
+            QuestionOption {
+                label: "Below".into(),
+                detail: None,
+            },
+        ],
+        other: true,
+        optional: false,
+    };
+    let form = |key: &str, question: Question| {
+        let ChannelRequest::Post {
+            channel_id,
+            post: body,
+        } = post(&ChannelId("#desk".into()), key, PostIntent::Question)
+        else {
+            unreachable!()
+        };
+        ChannelRequest::Post {
+            channel_id,
+            post: ChannelPost {
+                questions: vec![question],
+                ..body
+            },
+        }
+    };
+    let secret = asker.grant.token.clone();
+    let leaks: [fn(&mut Question, String); 4] = [
+        |question, secret| question.id = secret,
+        |question, secret| question.ask = secret,
+        |question, secret| question.options[0].label = secret,
+        |question, secret| question.options[1].detail = Some(secret),
+    ];
+    for leak in leaks {
+        let mut question = question.clone();
+        leak(&mut question, format!("before {secret} after"));
+        let error = agent_channel(&registry, &asker, form("leak", question.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("private capability"), "{error}");
+        let ChannelRequest::Post { post, .. } = form("leak", question) else {
+            unreachable!()
+        };
+        let error = agent_result(
+            &registry,
+            &asker,
+            AgentRequest::ChannelDirectPost {
+                launch_id: other.grant.launch_id.clone(),
+                post: Box::new(post),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("private capability"), "{error}");
+    }
+
+    let asked = agent_channel(&registry, &asker, form("ask", question.clone())).unwrap();
+    assert_eq!(asked["attention"], true);
+    let channel_id = ChannelId(asked["channel_id"].as_str().unwrap().into());
+    let message_id = MessageId(asked["message"]["id"].as_str().unwrap().into());
+    let resolve = |key: &str, action| ChannelRequest::ResolveQuestion {
+        channel_id: channel_id.clone(),
+        message_id: message_id.clone(),
+        idempotency_key: key.into(),
+        action,
+    };
+    let withdraw = |reason: &str| QuestionAction::Withdraw {
+        reason: Some(reason.into()),
+    };
+    let answer = QuestionAction::Answer {
+        answers: [(
+            "place".to_owned(),
+            QuestionAnswer {
+                selected: vec!["Below".into()],
+                ..QuestionAnswer::default()
+            },
+        )]
+        .into(),
+    };
+    for (launch, action, expected) in [
+        (&asker, QuestionAction::Dismiss {}, "unsupported agent"),
+        (&asker, answer.clone(), "unsupported agent"),
+        (
+            &asker,
+            withdraw(&format!("see {secret}")),
+            "private capability",
+        ),
+        (
+            &other,
+            withdraw("not mine"),
+            "only the agent launch that asked",
+        ),
+    ] {
+        let error = agent_channel(&registry, launch, resolve("refused", action))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    let receivers = [&asker, &other].map(|launch| receiver(&registry, launch));
+    let ChannelResponse::QuestionResolved { receipt } =
+        channel(&registry, None, resolve("answer", answer)).unwrap()
+    else {
+        panic!("question receipt")
+    };
+    assert_eq!((receipt.accepted, receipt.wake_count), (true, 1));
+    assert!(subscribe(&registry, &other, &receivers[1]).is_null());
+    let wake = subscribe(&registry, &asker, &receivers[0]);
+    let lookup = agent(
+        &registry,
+        &asker,
+        AgentRequest::ChannelWake {
+            batch_id: wake["channel_wake"]["batch_id"].as_str().unwrap().into(),
+            max_body_bytes: Some(2048),
+            include_source: false,
+        },
+    );
+    assert_eq!(lookup["post"]["message"]["author"]["kind"], "user");
+    assert_eq!(lookup["post"]["question_outcome"], "answered");
+    assert_eq!(
+        lookup["post"]["question_answer"]["answers"],
+        json!({"place": {"selected": ["Below"]}})
+    );
+    let late = agent_channel(&registry, &asker, resolve("late", withdraw("too late"))).unwrap();
+    assert_eq!(
+        (
+            &late["receipt"]["accepted"],
+            &late["receipt"]["state"]["status"]
+        ),
+        (&json!(false), &json!("answered"))
+    );
+
+    // The exact launch leaves with its pane, even if nothing else happens afterwards.
+    let open = agent_channel(&registry, &asker, form("open", question)).unwrap();
+    let pane = asker.grant.pane_id.clone();
+    send(&registry, Operation::PaneTerminate { pane_id: pane });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let ChannelResponse::Message { message } = channel(
+            &registry,
+            None,
+            ChannelRequest::Read {
+                supports_attachment_spans: false,
+                supports_events: true,
+                supports_questions: true,
+                supports_file_attachments: true,
+                channel_id: channel_id.clone(),
+                message_id: MessageId(open["message"]["id"].as_str().unwrap().into()),
+            },
+        )
+        .unwrap() else {
+            panic!("message reply")
+        };
+        if message.question_form.unwrap().author_departed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the departure was not recorded");
+        thread::sleep(Duration::from_millis(5));
+    }
+}

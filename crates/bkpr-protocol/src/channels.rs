@@ -801,8 +801,9 @@ pub struct ChannelSummary {
     /// `unread_attention` when the count is zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unread_attention_count: u32,
-    /// Forms waiting for the user. Reading the channel doesn't change them. Absent when
-    /// there are none, for agents and from older peers.
+    /// Forms that the user can still answer or dismiss. Reading the channel doesn't change
+    /// them. Absent when there are none, in archived threads and closed workspaces, for
+    /// agents and from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_questions: Option<OpenQuestions>,
     /// Change-stream position of the latest [`ChannelChangeKind::Question`], or zero. A

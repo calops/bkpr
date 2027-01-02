@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, atomic::AtomicUsize},
 };
 
-fn grant(actor: &Participant, launch: &str, tenure: &str) -> RoleGrant {
+pub(super) fn grant(actor: &Participant, launch: &str, tenure: &str) -> RoleGrant {
     RoleGrant {
         id: RoleGrantId(tenure.into()),
         workspace_id: WORKSPACE.into(),
@@ -25,7 +25,7 @@ fn grant(actor: &Participant, launch: &str, tenure: &str) -> RoleGrant {
     }
 }
 
-fn install(f: &Fixture, grant: &RoleGrant) -> Result<Option<RoleGrant>> {
+pub(super) fn install(f: &Fixture, grant: &RoleGrant) -> Result<Option<RoleGrant>> {
     f.engine
         .with_delivery_store(&|| false, &|_| true, |store| store.set_role(grant.clone()))
 }

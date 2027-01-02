@@ -10,6 +10,7 @@ pub(super) const TOOLS: &[&str] = &[
     "channel_post",
     "channel_read",
     "channel_wake",
+    "channel_withdraw",
     "discover_agents",
     "whoami",
 ];

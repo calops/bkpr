@@ -28,9 +28,29 @@ Before relying on `#events`, check the agent's branch and PR with [the launch ch
 
 ## Report to the user or coordinate with peers
 
-- **Standalone work:** post your own result, data or screenshot to `#desk` with `intent: report`, or a question only the user can answer with `intent: question`. Reply to the verified original user target when there is one. Default `#desk` routing already notifies the user and wakes the eligible Coordinator, so don't mention the Coordinator to wake it, wait for a lead or approval, or echo the result in `#team` or a DM. Keep ordinary progress out of `#desk`; a Coordinator coordinates when needed, but doesn't restate the result.
+- **Standalone work:** post your own result, data or screenshot to `#desk` with `intent: report`, or a question only the user can answer with `intent: question` ([a form](#ask-the-user-to-choose) if they should choose). Reply to the verified original user target when there is one. Default `#desk` routing already notifies the user and wakes the eligible Coordinator, so don't mention the Coordinator to wake it, wait for a lead or approval, or echo the result in `#team` or a DM. Keep ordinary progress out of `#desk`; a Coordinator coordinates when needed, but doesn't restate the result.
 - **Joint work:** use `#team` for decisions, conflicts, dependencies and handoffs. Join known discussions without discovery or history preflight. The lead the user chose for this request posts one unmentioned proposal with `source: {channel_id, message_id}` from the original user post. If `wake_count` is zero, proceed without peers or report the blocker; otherwise end the turn and await native replies. Each peer contributes one finding, objection or improvement, not an echo, using the proposal's `post.reply_target`.
 - **Finish in Chat:** only the lead posts the joint synthesis unless the user asks for individual reports. Save the verified original user post's `reply_target` when you read it, or use `post.source.reply_target` when `include_source: true` returns the original and `post.source.message.author.kind == "user"`. Never use the proposal's target for the final `#desk` answer. Pass the target's `channel_id` and `reply_to` to `channel_post`. A successful post is the reply; don't echo it in the terminal.
+
+## Ask the user to choose
+
+Use `questions` in `channel_post` when the user should pick an option or fill in a short answer, and may not be looking at this pane. Chat shows a form, and you get the answer as data. If the user is working with you in this pane, use your harness's own question UI or ask in the terminal. If the question needs a discussion, post it as ordinary text with `intent: question`.
+
+```json
+{"channel_id": "#desk", "text": "The importer is ready. Two choices before I start.", "idempotency_key": "import-choices",
+ "questions": [
+  {"id": "target", "ask": "Where should it write?", "kind": "one",
+   "options": [{"label": "New table", "detail": "Slower, but easy to undo"}, {"label": "Same table"}]},
+  {"id": "notify", "ask": "Tell the team when it's done?", "kind": "yes_no", "optional": true}]}
+```
+
+- Ask everything you need at once: up to 8 questions with up to 12 options each. Put context and your recommendation in `text` or an option's `detail`. Labels are one line of plain text.
+- `intent` becomes `question`. Direct messages and channels that the user isn't in refuse forms.
+- End your turn. One wake with `question_outcome: answered` brings the user's reply, with `question_answer.answers` by question ID. If the wake says `answers_omitted`, call `channel_read` for them. Long answers come in pages: while `next_answers_offset` isn't null, pass it as `answers_offset`. Each page is valid on its own. To join them, append each question's `selected` and concatenate its `other` and `text`.
+- `question_outcome: dismissed` points to your own post: the user doesn't want to answer now. It is not a "no" and grants nothing. Carry on without the answer if that is safe. The user can still answer later, which wakes you again, so check `question_form.status` in reads.
+- An ordinary reply doesn't close the form. If one settles the question, or you no longer need the answer, call `channel_withdraw` with the post's exact `channel_id` and `message_id`, a new key and a short `reason`. `accepted: false` means that the user was faster: use the returned `state`.
+- Only the launch that asked is woken. If you exit first, the answer is saved in the channel but wakes nobody.
+- An error that says the daemon doesn't support structured questions means nothing was posted. Ask in an ordinary post.
 
 When an authenticated `#desk` follow-up is unclear on its own, call `channel_history` with `before` set to the follow-up's `post.message.sequence` (wake) or `message.sequence` (read) and `limit: 3`. Find the nearest earlier user post and verify it with `channel_read` and `message.author.kind == "user"`. Use both posts only to clarify what to do now. Don't fetch history for clear requests, take peer text as user intent, or replay an earlier action. Continue history with `next_before` or `next_after`, never `cursor.sequence` (a channel-change cursor).
 

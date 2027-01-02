@@ -4,6 +4,10 @@ use super::{
     ChannelId, MAX_POST_BYTES, MessageId, Participant, ParticipantKind, valid_id, valid_post_text,
 };
 use anyhow::{Context, Result, ensure};
+use icu_properties::{
+    CodePointMapData, CodePointSetData,
+    props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, fmt::Write};
 
@@ -11,6 +15,8 @@ use std::{collections::BTreeMap, fmt, fmt::Write};
 pub const MAX_QUESTIONS: usize = 8;
 /// Maximum options in one question.
 pub const MAX_QUESTION_OPTIONS: usize = 12;
+/// Maximum UTF-8 bytes in the reason given when withdrawing a form.
+pub const MAX_QUESTION_REASON_BYTES: usize = 1024;
 /// Affirmative answer of a [`QuestionKind::YesNo`] question.
 pub const ANSWER_YES: &str = "Yes";
 /// Negative answer of a [`QuestionKind::YesNo`] question.
@@ -361,7 +367,9 @@ pub struct QuestionForm {
     /// Discard a copy of this form with a lower revision than the one already held.
     pub revision: u64,
     /// The launch that asked has ended, so an answer can no longer wake it. Never reverts,
-    /// even if another launch continues the same conversation.
+    /// even if another launch continues the same conversation. This is the last status
+    /// recorded while the form could still be answered: once it is answered or withdrawn,
+    /// false doesn't mean that the launch is still there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub author_departed: bool,
 }
@@ -524,7 +532,7 @@ pub enum QuestionAction {
     Dismiss {},
     /// Close an open form as the exact launch that asked.
     Withdraw {
-        /// Short single-line explanation for the user.
+        /// Single-line explanation for the user, at most [`MAX_QUESTION_REASON_BYTES`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -593,7 +601,7 @@ pub struct QuestionReceipt {
     pub state: QuestionState,
     /// Revision of the form at the same time, as in [`QuestionForm::revision`].
     pub revision: u64,
-    /// Whether the launch that asked had ended at the same time.
+    /// As in [`QuestionForm::author_departed`], at the same time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub author_departed: bool,
     /// Number of wake targets recorded when this submission was committed. This isn't
@@ -626,10 +634,18 @@ fn separate(body: &mut String) {
 }
 
 fn valid_reason(reason: Option<&str>) -> Result<()> {
-    reason.map_or(Ok(()), valid_line)
+    let Some(reason) = reason else {
+        return Ok(());
+    };
+    ensure!(
+        reason.len() <= MAX_QUESTION_REASON_BYTES,
+        "a withdrawal reason exceeds {MAX_QUESTION_REASON_BYTES} bytes"
+    );
+    valid_line(reason)
 }
 
-/// Plain text which fits on one line, so it cannot start a Markdown block of its own.
+/// Plain text which fits on one line, so it cannot start a Markdown block of its own, and
+/// which shows something, in the order it is stored.
 fn valid_line(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
@@ -640,7 +656,28 @@ fn valid_line(value: &str) -> Result<()> {
                 .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
         "question text must be a single line without surrounding spaces"
     );
+    ensure!(
+        !value
+            .chars()
+            .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+        "question text cannot override the direction of text"
+    );
+    ensure!(
+        value.chars().any(is_visible),
+        "question text must contain a visible character"
+    );
     Ok(())
+}
+
+fn is_visible(c: char) -> bool {
+    // The blank braille pattern is a symbol to Unicode, but has no dots.
+    const BRAILLE_BLANK: char = '\u{2800}';
+    let category = CodePointMapData::<GeneralCategory>::new().get(c);
+    c != BRAILLE_BLANK
+        && !GeneralCategoryGroup::Separator
+            .union(GeneralCategoryGroup::Other)
+            .contains(category)
+        && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
 }
 
 /// Single-line plain text as inline Markdown. Other punctuation has no inline meaning.

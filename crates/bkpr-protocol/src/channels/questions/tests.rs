@@ -196,3 +196,51 @@ fn dismissal_rejects_unknown_arguments() {
             .is_err()
     );
 }
+
+#[test]
+fn labels_are_visible_and_read_in_the_order_they_are_stored() {
+    let with_label = |label: &str| {
+        Question::validate_all(&questions(json!([
+            {"id": "q", "ask": "Q", "kind": "one", "options": [{"label": label}]}
+        ])))
+    };
+    for valid in [
+        "é",
+        "e\u{301}",
+        "שלום",
+        "\u{200f}مرحبا",
+        "می\u{200c}خواهم",
+        "क्\u{200d}ष",
+        "👩\u{200d}💻",
+        "❤\u{fe0f}",
+        "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        "東京",
+        "→",
+    ] {
+        with_label(valid).unwrap_or_else(|error| panic!("{valid:?}: {error}"));
+    }
+    for invalid in [
+        "\u{200b}",
+        "\u{200d}\u{fe0f}",
+        "\u{3164}",
+        "\u{2060}\u{feff}",
+        "\u{2800}",
+        "safe\u{202e}txt",
+        "\u{202a}a\u{202c}",
+        "a\u{2066}b\u{2069}",
+    ] {
+        assert!(with_label(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn a_withdrawal_reason_is_short() {
+    let withdraw = |bytes| {
+        QuestionAction::Withdraw {
+            reason: Some("x".repeat(bytes)),
+        }
+        .validate()
+    };
+    withdraw(MAX_QUESTION_REASON_BYTES).unwrap();
+    assert!(withdraw(MAX_QUESTION_REASON_BYTES + 1).is_err());
+}

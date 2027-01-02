@@ -42,6 +42,8 @@ mod legacy;
 #[cfg(test)]
 #[path = "png_budget_tests.rs"]
 mod png_budget_tests;
+#[path = "questions.rs"]
+mod questions;
 #[path = "recovery_index.rs"]
 mod recovery_index;
 #[path = "role_threads.rs"]
@@ -52,17 +54,19 @@ mod wakes;
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
 // The newest boundary below. A bump replaces this reference with its own constant.
-const STORE_VERSION: i64 = EVENT_AUTHOR_VERSION;
+const STORE_VERSION: i64 = QUESTION_VERSION;
 const ATTENTION_SNAPSHOT_VERSION: i64 = 23;
 const DESK_DEFAULTS_VERSION: i64 = 24;
-// Backend-authored event posts, which older readers cannot decode.
-const EVENT_AUTHOR_VERSION: i64 = 25;
+// Version 25 added backend-authored event posts, which older readers cannot decode.
+// Forms and their answers, which older daemons would store nowhere.
+const QUESTION_VERSION: i64 = 26;
 const REPLY_ACK_VERSION: i64 = 20;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
 const FIRST_FILE_VERSION: i64 = 19;
 const STORE_NAME: &str = "channels.sqlite3";
 const MAX_PENDING: usize = 4096;
+const WAKE_CAPACITY: &str = "channel notification capacity exceeded";
 const READ_POST: &str = "SELECT summary,body,
     CASE WHEN ?3 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END,
     h.kind,m.model
@@ -220,6 +224,8 @@ pub(crate) struct Store {
     session_id: String,
     uploads: Arc<std::sync::Mutex<files::ActiveUploads>>,
     pub(super) retirement_epoch: u64,
+    /// Launch retirement last compared with the forms that launches asked.
+    pub(super) asker_epoch: u64,
     pub(super) catalog_epoch: Option<u64>,
     pub(super) launch_active: Option<Arc<OnceLock<Box<super::LaunchActive>>>>,
     roles: BTreeMap<String, RoleGrant>,
@@ -256,6 +262,12 @@ struct MessagePage<'a> {
     attachment_spans: Vec<ChannelAttachmentSpan>,
     body_bytes: usize,
     next_offset: Option<usize>,
+    /// On the first page of a post that asks questions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question_form: Option<serde_json::Value>,
+    /// On the first page of a post that answers questions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question_answer: Option<serde_json::Value>,
     reply_target: ReplyTarget<'a>,
 }
 
@@ -430,6 +442,9 @@ impl Store {
         if version < DESK_DEFAULTS_VERSION {
             upgrade_default_desks(&tx)?;
         }
+        if version < QUESTION_VERSION {
+            questions::migrate(&tx)?;
+        }
         if version < STORE_VERSION {
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
@@ -454,6 +469,7 @@ impl Store {
             )?;
             // A new runtime cannot offer abandoned work; old queue rows need no order backfill.
             tx.execute_batch(RETIRE_OLD_WAKE_WORK)?;
+            questions::record_departures(&tx, &|_| false)?;
         }
         tx.commit()?;
         if version == 0 {
@@ -475,6 +491,7 @@ impl Store {
             session_id: session_id.to_owned(),
             uploads,
             retirement_epoch: 0,
+            asker_epoch: 0,
             catalog_epoch: None,
             launch_active: None,
             roles: BTreeMap::new(),
@@ -800,7 +817,8 @@ impl Store {
             | ChannelRequest::Read { channel_id, .. }
             | ChannelRequest::MarkRead { channel_id, .. }
             | ChannelRequest::UploadAttachment { channel_id, .. }
-            | ChannelRequest::GetAttachment { channel_id, .. } => channel_id,
+            | ChannelRequest::GetAttachment { channel_id, .. }
+            | ChannelRequest::ResolveQuestion { channel_id, .. } => channel_id,
             _ => unreachable!("workspace and subscription routes are handled separately"),
         };
         let defer_post_roster = matches!(
@@ -808,6 +826,7 @@ impl Store {
             ChannelRequest::Post { .. }
                 | ChannelRequest::PostUser { .. }
                 | ChannelRequest::PostUserWithCoordinator { .. }
+                | ChannelRequest::ResolveQuestion { .. }
         );
         let (channel, authority) =
             self.access_with_roster(channel_id, &admit, routes.workspace, defer_post_roster)?;
@@ -919,7 +938,7 @@ impl Store {
                 supports_file_attachments,
                 supports_attachment_spans,
                 supports_events,
-                ..
+                supports_questions,
             } => Ok((
                 files::compatible_read(
                     self.history(
@@ -928,7 +947,7 @@ impl Store {
                         channel.delegation_workspace(&authority, routes.workspace),
                         (before, after),
                         limit,
-                        supports_attachment_spans,
+                        (supports_attachment_spans, supports_questions),
                     )?,
                     supports_file_attachments,
                     supports_events,
@@ -941,14 +960,14 @@ impl Store {
                 supports_file_attachments,
                 supports_attachment_spans,
                 supports_events,
-                ..
+                supports_questions,
             } => Ok((
                 files::compatible_read(
                     self.read(
                         &channel_id,
                         &message_id,
                         channel.delegation_workspace(&authority, routes.workspace),
-                        supports_attachment_spans,
+                        (supports_attachment_spans, supports_questions),
                     )?,
                     supports_file_attachments,
                     supports_events,
@@ -977,6 +996,23 @@ impl Store {
                 channel_id,
                 attachment_id,
             } => Ok((self.attachment(&channel_id, &attachment_id)?, false)),
+            ChannelRequest::ResolveQuestion {
+                channel_id,
+                message_id,
+                idempotency_key,
+                action,
+            } => self.resolve_question(
+                &channel,
+                questions::Submission {
+                    channel_id,
+                    message_id,
+                    key: idempotency_key,
+                    action,
+                },
+                authority,
+                &admit,
+                &routes,
+            ),
             _ => unreachable!("workspace and subscription routes are handled separately"),
         }
     }
@@ -1177,6 +1213,9 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let next_after =
             take_extra(&mut channels, limit).then(|| channels.last().unwrap().id.clone());
+        if user {
+            questions::project_open(&self.connection, authority.workspace_open, &mut channels)?;
+        }
         Ok(ChannelResponse::Listed {
             channels,
             next_after,
@@ -1458,6 +1497,12 @@ impl Store {
             );
         }
         self.require_compose(id, &channel, &authority)?;
+        let asks = !post.questions.is_empty();
+        let fallback_start = if asks {
+            questions::append_fallback(&mut post, &authority, channel.direct)?
+        } else {
+            0
+        };
         if channel.direct {
             ensure!(
                 authority.actor.kind == ParticipantKind::Agent,
@@ -1677,10 +1722,7 @@ impl Store {
                     WakePolicy::AddressedOnly => addressed,
                     WakePolicy::None => false,
                 } {
-                    ensure!(
-                        wakes.len() < MAX_PENDING,
-                        "channel notification capacity exceeded"
-                    );
+                    ensure!(wakes.len() < MAX_PENDING, WAKE_CAPACITY);
                     wakes.push(WakeTarget {
                         launch,
                         binding: entry.binding_revision,
@@ -1784,7 +1826,7 @@ impl Store {
                 if wakes.len() + additional > capacity {
                     ensure!(
                         !reclaimed && wakes.len() + additional <= MAX_PENDING,
-                        "channel notification capacity exceeded"
+                        WAKE_CAPACITY
                     );
                     // Reconciliation may inspect registry state and write SQLite.
                     // Unpin bindings before it, then check the final targets again.
@@ -1986,7 +2028,27 @@ impl Store {
                 ],
             )?;
         }
-        insert_wakes(&tx, id, &message, &wakes, pending_wakes)?;
+        if asks {
+            questions::insert_form(
+                &tx,
+                id,
+                &message,
+                authority
+                    .launch_id
+                    .as_deref()
+                    .context("questions require an authenticated agent launch")?,
+                (&post.questions, fallback_start),
+                attention,
+            )?;
+        }
+        insert_wakes(
+            &tx,
+            id,
+            (&message.id, message.sequence),
+            &wakes,
+            pending_wakes,
+            None,
+        )?;
         if attention {
             let enqueue_ordinal = tx.last_insert_rowid();
             let attention_channel = if channel.direct {
@@ -2451,7 +2513,7 @@ impl Store {
         workspace: Option<&str>,
         (before, after): (Option<u64>, Option<u64>),
         limit: u16,
-        supports_attachment_spans: bool,
+        (supports_attachment_spans, supports_questions): (bool, bool),
     ) -> Result<ChannelResponse> {
         let sql = if after.is_some() {
             "SELECT summary,body,
@@ -2483,7 +2545,12 @@ impl Store {
         let mut content_bytes = 0;
         let grant = workspace.and_then(|workspace| self.active_role_grant(workspace));
         while let Some(row) = rows.next()? {
-            let message = self.message(id, row, grant, supports_attachment_spans)?;
+            let message = self.message(
+                id,
+                row,
+                grant,
+                (supports_attachment_spans, supports_questions),
+            )?;
             content_bytes += message.content_bytes();
             ensure!(
                 !messages.is_empty() || content_bytes <= MAX_HISTORY_BYTES,
@@ -2522,7 +2589,7 @@ impl Store {
         id: &ChannelId,
         message_id: &MessageId,
         workspace: Option<&str>,
-        supports_attachment_spans: bool,
+        (supports_attachment_spans, supports_questions): (bool, bool),
     ) -> Result<ChannelResponse> {
         let mut statement = self.connection.prepare(READ_POST)?;
         let mut rows = statement.query(params![
@@ -2534,7 +2601,7 @@ impl Store {
             id,
             rows.next()?.context("channel message unavailable")?,
             workspace.and_then(|workspace| self.active_role_grant(workspace)),
-            supports_attachment_spans,
+            (supports_attachment_spans, supports_questions),
         )?;
         Ok(ChannelResponse::Message {
             message: Box::new(message),
@@ -2631,7 +2698,17 @@ impl Store {
         };
         let mut attachment_spans = read_attachment_spans(row)?;
         attachment_spans.retain(|span| (offset..end).contains(&(span.start as usize)));
+        let (question_form, question_answer) = if offset == 0 {
+            (
+                questions::agent_form(&self.connection, &message)?,
+                questions::agent_answer(&self.connection, &message)?,
+            )
+        } else {
+            (None, None)
+        };
         project(MessagePage {
+            question_form,
+            question_answer,
             attachments,
             attachment_spans,
             message,
@@ -2653,11 +2730,19 @@ impl Store {
         id: &ChannelId,
         row: &Row<'_>,
         grant: Option<&RoleGrant>,
-        supports_attachment_spans: bool,
+        (supports_attachment_spans, supports_questions): (bool, bool),
     ) -> Result<ChannelMessage> {
         let message: MessageSummary = json(row, 0)?;
         let attachments = self.message_attachments(id, &message)?;
         let current_delegation = role_threads::delegation(grant, &message).cloned();
+        let (question_form, question_answer) = if supports_questions {
+            (
+                questions::form(&self.connection, &message)?,
+                questions::answer(&self.connection, &message)?,
+            )
+        } else {
+            (None, None)
+        };
         Ok(ChannelMessage {
             message,
             text: row.get(1)?,
@@ -2665,8 +2750,8 @@ impl Store {
             current_delegation,
             author_harness: optional_json(row, 3)?,
             author_model: optional_json(row, 4)?,
-            question_form: None,
-            question_answer: None,
+            question_form,
+            question_answer,
             attachment_spans: if supports_attachment_spans {
                 read_attachment_spans(row)?
             } else {
@@ -2723,6 +2808,7 @@ impl Store {
         id: &ChannelId,
         after: Option<u64>,
         limit: u16,
+        supports_questions: bool,
         admit: &impl Fn(&str) -> Result<ChannelAuthority>,
         caller_workspace: Option<&str>,
     ) -> Result<(u64, Vec<ChannelChange>, bool, bool)> {
@@ -2739,11 +2825,14 @@ impl Store {
             return Ok((after, Vec::new(), false, open));
         }
         let mut statement = self.connection.prepare(
-            "SELECT sequence,kind FROM changes
+            "SELECT sequence,kind,NULL FROM changes
              WHERE channel_id=?1 AND participant_id IS NULL AND sequence>?3 AND sequence<=?4
              UNION ALL
-             SELECT sequence,kind FROM changes
+             SELECT sequence,kind,NULL FROM changes
              WHERE channel_id=?1 AND participant_id=?2 AND sequence>?3 AND sequence<=?4
+             UNION ALL
+             SELECT sequence,NULL,message_id FROM question_changes
+             WHERE ?6 AND channel_id=?1 AND sequence>?3 AND sequence<=?4
              ORDER BY sequence LIMIT ?5",
         )?;
         let mut changes = statement
@@ -2753,13 +2842,19 @@ impl Store {
                     authority.actor.id.as_ref(),
                     after,
                     channel.change_sequence,
-                    limit + 1
+                    limit + 1,
+                    supports_questions
                 ],
                 |r| {
+                    let message_id = r.get::<_, Option<String>>(2)?.map(MessageId);
                     Ok(ChannelChange {
                         sequence: r.get(0)?,
-                        kind: decode_change(r.get(1)?)?,
-                        message_id: None,
+                        kind: if message_id.is_some() {
+                            ChannelChangeKind::Question
+                        } else {
+                            decode_change(r.get(1)?)?
+                        },
+                        message_id,
                     })
                 },
             )?
@@ -3124,34 +3219,35 @@ pub(super) fn insert_post(
     add_change(tx, id, ChannelChangeKind::Post, None)
 }
 
-/// Queue native wakes for the post just inserted by this transaction.
+/// Queue native wakes pointing to a post after all earlier work.
 fn insert_wakes(
     tx: &Transaction<'_>,
     id: &ChannelId,
-    message: &MessageSummary,
+    (message, sequence): (&MessageId, u64),
     wakes: &[WakeTarget<'_>],
     pending: bool,
+    question_outcome: Option<&str>,
 ) -> Result<()> {
     if wakes.is_empty() {
         return Ok(());
     }
-    // `posts` is the last rowid table inserted into by this transaction.
-    let enqueue_ordinal = tx.last_insert_rowid();
+    let enqueue_ordinal: i64 = tx.query_row("SELECT max(rowid) FROM posts", [], |r| r.get(0))?;
     let mut insert = tx.prepare(
-        "INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed,pending,binding_revision,enqueue_ordinal,channel_sequence)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed,pending,binding_revision,enqueue_ordinal,channel_sequence,question_outcome)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
     )?;
     for wake in wakes {
         insert.execute(params![
             id.as_ref(),
-            message.id.as_ref(),
+            message.as_ref(),
             wake.participant,
             wake.launch,
             wake.addressed,
             pending,
             wake.binding,
             enqueue_ordinal,
-            message.sequence,
+            sequence,
+            question_outcome,
         ])?;
     }
     Ok(())
@@ -3668,7 +3764,7 @@ fn add_change(
         ChannelChangeKind::Settings => 1,
         ChannelChangeKind::Membership => 2,
         ChannelChangeKind::ReadPosition => 3,
-        ChannelChangeKind::Question => anyhow::bail!("question changes are not stored"),
+        ChannelChangeKind::Question => bail!("question changes have their own table"),
     };
     tx.execute(
         "INSERT INTO changes VALUES(?1,?2,?3,?4)",

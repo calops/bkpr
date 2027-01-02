@@ -1,5 +1,6 @@
 use super::{
-    CURRENT_UNREAD_ATTENTION_COUNT_SQL, Store, StoredChannel, provision_channels, take_extra,
+    CURRENT_UNREAD_ATTENTION_COUNT_SQL, Store, StoredChannel, provision_channels, questions,
+    take_extra,
 };
 use anyhow::{Result, ensure};
 use bkpr_protocol::channels::{
@@ -151,7 +152,9 @@ fn snapshot(
             |r| summary(r, 0, r.get(11)?),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let next_after = take_extra(&mut channels, limit).then(|| {
+    let more = take_extra(&mut channels, limit);
+    questions::project_open(connection, true, &mut channels)?;
+    let next_after = more.then(|| {
         let last = channels.last().unwrap();
         ChannelCatalogPage {
             cursor: cursor.clone(),
@@ -226,6 +229,14 @@ fn changes(
         if !more {
             sequence = newest;
         }
+        questions::project_open(
+            connection,
+            true,
+            changes.iter_mut().filter_map(|change| match change {
+                ChannelCatalogChange::Upsert { channel } => Some(channel),
+                ChannelCatalogChange::WorkspaceClosed { .. } => None,
+            }),
+        )?;
     }
     Ok(ChannelResponse::CatalogChanges {
         cursor: ChannelCatalogCursor { store_id, sequence },
@@ -247,6 +258,21 @@ pub(super) fn record_read_position(
          FROM channels c JOIN catalog_identity i ON i.actor_id=?2 WHERE c.id=?1",
         params![id.as_ref(), actor.as_ref(), previous],
     )?;
+    Ok(())
+}
+
+/// Journal a change that leaves every before-image column as it was.
+pub(super) fn record_question_change(tx: &Transaction<'_>, id: &ChannelId) -> Result<()> {
+    tx.prepare(
+        "INSERT INTO catalog_events(workspace_id,channel_id,old_workspace_wide,old_settings,
+                                    old_last_sequence,old_last_attention,old_through)
+         SELECT c.workspace_id,c.id,c.workspace_wide,c.settings,c.last_sequence,c.last_attention,
+                COALESCE((SELECT p.through FROM positions p
+                          JOIN catalog_identity i ON p.participant_id=i.actor_id
+                          WHERE p.channel_id=c.id),0)
+         FROM channels c WHERE c.id=?1",
+    )?
+    .execute([id.as_ref()])?;
     Ok(())
 }
 

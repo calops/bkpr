@@ -20,6 +20,9 @@ mod event_tests;
 #[path = "file_tests.rs"]
 mod file_tests;
 
+#[path = "question_tests.rs"]
+mod question_tests;
+
 #[path = "role_tests.rs"]
 mod role_tests;
 
@@ -1545,37 +1548,6 @@ fn ordinary_reply_leaves_read_delivery_available_for_explicit_ack() {
             ))
             .unwrap()
     );
-}
-
-#[test]
-fn questions_are_refused_without_storing_their_fallback_or_changing_the_channel() {
-    let f = Fixture::new();
-    let channel = f.wide(quiet());
-    let existing = posted(f.as_actor(&f.a, send(&channel, post("existing"))).unwrap());
-    let form = ChannelPost {
-        intent: PostIntent::Question,
-        questions: vec![Question {
-            id: "go".into(),
-            ask: "Start now?".into(),
-            kind: QuestionKind::YesNo,
-            options: Vec::new(),
-            other: true,
-            optional: false,
-        }],
-        ..post("form")
-    };
-    let resolve = ChannelRequest::ResolveQuestion {
-        channel_id: channel.clone(),
-        message_id: existing.id,
-        idempotency_key: "dismiss".into(),
-        action: QuestionAction::Dismiss {},
-    };
-    for (actor, request) in [(&f.a, send(&channel, form)), (&f.user, resolve)] {
-        let error = f.as_actor(actor, request).unwrap_err().to_string();
-        assert!(error.contains("does not support structured questions"));
-    }
-    let next = posted(f.as_actor(&f.a, send(&channel, post("form"))).unwrap());
-    assert_eq!(next.sequence, existing.sequence + 1);
 }
 
 #[test]
@@ -5072,7 +5044,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             Ok((version, index))
         })
         .unwrap();
-    assert_eq!((version, index), (25, true));
+    assert_eq!((version, index), (26, true));
     assert_eq!(f.reply_ack_receipt_count(), 1);
     let snapshot_columns: i64 = f
         .engine

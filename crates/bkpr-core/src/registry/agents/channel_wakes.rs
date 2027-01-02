@@ -1,6 +1,6 @@
 use super::*;
 use crate::channels::{ChannelClaim, ChannelRecipient, WakeTarget};
-use bkpr_protocol::channels::{ChannelId, ChannelRequest, MessageId};
+use bkpr_protocol::channels::{ChannelId, ChannelRequest, MessageId, QuestionAction};
 
 mod direct;
 
@@ -137,17 +137,12 @@ impl Registry {
                 "channel page limit must be between 1 and 10"
             ),
             ChannelRequest::Post { post, .. } => {
-                let token = &launch.grant.token;
-                ensure!(
-                    !post.text.contains(token)
-                        && !post.idempotency_key.contains(token)
-                        && post.source.as_ref().is_none_or(|source| {
-                            !source.channel_id.as_ref().contains(token)
-                                && !source.message_id.as_ref().contains(token)
-                        }),
-                    "channel post contains a private capability"
-                );
+                refuse_secret(launch, post, "channel post")?;
             }
+            ChannelRequest::ResolveQuestion {
+                action: QuestionAction::Withdraw { .. },
+                ..
+            } => refuse_secret(launch, &request, "question withdrawal")?,
             ChannelRequest::Create { name, .. } => ensure!(
                 !name.contains(&launch.grant.token),
                 "channel name contains a private capability"
@@ -499,6 +494,15 @@ impl Registry {
             .release_channel_dispatch(launch, batch, generation);
         Ok(())
     }
+}
+
+/// Keep the launch's own credential out of every string that others can read.
+fn refuse_secret(launch: &Launch, content: &impl serde::Serialize, what: &str) -> Result<()> {
+    ensure!(
+        !serde_json::to_string(content)?.contains(&launch.grant.token),
+        "{what} contains a private capability"
+    );
+    Ok(())
 }
 
 fn channel_tool_reply(payload: Payload) -> Result<Value> {

@@ -243,6 +243,7 @@ dependencies = [
  "bytes",
  "compact_str",
  "flate2",
+ "icu_properties",
  "planus",
  "png",
  "schemars",

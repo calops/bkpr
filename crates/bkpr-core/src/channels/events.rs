@@ -4,9 +4,8 @@
 //! caller's verified context, never from channel policy, mentions or the post text.
 use super::{
     ChannelId, MAX_MENTIONS, MessageId, MessageSummary, Participant, ParticipantId,
-    ParticipantKind, PostIntent, Result, Sha256, Store, StoredChannel, WakeTarget,
-    WorkspaceParticipant, insert_post, insert_wakes, member, new_id, optional_wake_access,
-    unix_time_ms,
+    ParticipantKind, PostIntent, Result, Sha256, Store, StoredChannel, WakeTarget, insert_post,
+    insert_wakes, member, new_id, optional_wake_access, unix_time_ms,
 };
 use crate::channels::{EventRoutes, NewEvent, PublishedEvents};
 use anyhow::{Context, ensure};
@@ -156,7 +155,7 @@ impl Store {
         let tx = self.connection.transaction()?;
         let mut published = Vec::new();
         for (offset, ((index, event, key), selected)) in fresh.iter().zip(&recipients).enumerate() {
-            let wakes: Vec<_> = selected.iter().map(wake_target).collect();
+            let wakes: Vec<_> = selected.iter().filter_map(WakeTarget::addressed).collect();
             let message = MessageSummary {
                 id: MessageId(new_id()),
                 sequence: channel.last_sequence + 1 + offset as u64,
@@ -193,7 +192,14 @@ impl Store {
                 &event.text,
                 (u32::try_from(wakes.len())?, false, None),
             )?;
-            insert_wakes(&tx, &id, &message, &wakes, true)?;
+            insert_wakes(
+                &tx,
+                &id,
+                (&message.id, message.sequence),
+                &wakes,
+                true,
+                None,
+            )?;
             if !wakes.is_empty() {
                 woken.push(*index);
             }
@@ -213,14 +219,5 @@ impl Store {
             deferred,
             woken,
         })
-    }
-}
-
-fn wake_target(entry: &WorkspaceParticipant) -> WakeTarget<'_> {
-    WakeTarget {
-        launch: entry.launch_id.as_deref().expect("eligible agent launch"),
-        binding: entry.binding_revision,
-        participant: entry.actor.id.as_ref(),
-        addressed: true,
     }
 }
