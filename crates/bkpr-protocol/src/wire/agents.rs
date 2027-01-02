@@ -1,7 +1,7 @@
 use super::{Budget, generated::native_wire as g};
-use crate::channels::{ChannelId, MessageId, valid_id};
+use crate::channels::{ChannelId, ChannelPost, MessageId, valid_id};
 use crate::*;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use planus::{Builder, UnionOffset};
 
 use super::operations::{read_operation, write_operation};
@@ -172,7 +172,7 @@ pub(super) fn write_agent_request(
             g::AgentRequest::create_agent_request_channel_read(builder, table)
         }
         AgentRequest::ChannelDirectPost { launch_id, post } => {
-            post.validate()?;
+            valid_direct_post(post)?;
             let launch_id = write_channel_identity(builder, launch_id, budget)?;
             let post = super::channels::write_post(builder, post, budget, depth + 1)?;
             let table = g::AgentRequestChannelDirectPost::create(builder, launch_id, post);
@@ -325,7 +325,7 @@ pub(super) fn read_agent_request(
         g::AgentRequestRef::AgentRequestChannelDirectPost(value) => {
             let launch_id = read_channel_identity(value.launch_id()?, budget)?;
             let post = super::channels::read_post(value.post()?, budget, depth + 1)?;
-            post.validate()?;
+            valid_direct_post(&post)?;
             AgentRequest::ChannelDirectPost {
                 launch_id,
                 post: Box::new(post),
@@ -431,4 +431,13 @@ pub(super) fn read_agent_wake_outcome(
             },
         },
     })
+}
+
+fn valid_direct_post(post: &ChannelPost) -> Result<()> {
+    post.validate()?;
+    ensure!(
+        post.questions.is_empty(),
+        "questions need a channel that the user is a member of"
+    );
+    Ok(())
 }

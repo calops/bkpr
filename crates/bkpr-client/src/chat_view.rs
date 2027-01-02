@@ -4574,6 +4574,8 @@ mod tests {
                 direct: false,
                 role_thread: None,
                 unread_attention_count: 0,
+                open_questions: None,
+                question_change: 0,
             },
         )]));
     }
@@ -4683,6 +4685,8 @@ mod tests {
                 current_delegation: None,
                 author_harness: None,
                 author_model: None,
+                question_form: None,
+                question_answer: None,
             },
         )
     }
@@ -5962,6 +5966,8 @@ mod tests {
                     current_delegation: None,
                     author_harness: None,
                     author_model: None,
+                    question_form: None,
+                    question_answer: None,
                 },
             )
         };
@@ -7070,6 +7076,8 @@ mod tests {
                     current_delegation: None,
                     author_harness: None,
                     author_model: None,
+                    question_form: None,
+                    question_answer: None,
                 },
             )
         })

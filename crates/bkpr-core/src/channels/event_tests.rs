@@ -90,6 +90,7 @@ impl Fixture {
                     supports_file_attachments: true,
                     supports_attachment_spans: false,
                     supports_events,
+                    supports_questions: false,
                 },
             )
             .unwrap()

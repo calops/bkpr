@@ -13,6 +13,7 @@ impl Registry {
         ChannelRequest::Read {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             supports_file_attachments: true,
             channel_id: channel_id.clone(),
             message_id: message_id.clone(),

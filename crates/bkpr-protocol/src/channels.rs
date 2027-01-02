@@ -10,6 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod questions;
+pub(crate) use questions::valid_answers;
+pub use questions::*;
+
 /// Maximum records in a list, roster, history or subscription page.
 pub const MAX_PAGE_LIMIT: u16 = 64;
 /// Maximum summed [`ChannelMessage::content_bytes`] in one history page.
@@ -395,6 +399,10 @@ pub struct ChannelPost {
     /// With `reply_to`, atomically accept responsibility for the agent's already-read delivery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acknowledge_reply: bool,
+    /// Questions for the user, answered as one form. Requires agent authority and
+    /// [`PostIntent::Question`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
 }
 
 impl ChannelPost {
@@ -403,9 +411,18 @@ impl ChannelPost {
         valid_id(&self.idempotency_key)?;
         valid_post_text(&self.text)?;
         ensure!(
-            !self.text.trim().is_empty() || !self.attachments.is_empty(),
-            "channel post requires text or an attachment"
+            !self.text.trim().is_empty()
+                || !self.attachments.is_empty()
+                || !self.questions.is_empty(),
+            "channel post requires text, an attachment or questions"
         );
+        if !self.questions.is_empty() {
+            ensure!(
+                self.intent == PostIntent::Question,
+                "a post with questions requires the question intent"
+            );
+            Question::append_markdown(&self.questions, &self.text)?;
+        }
         ensure!(
             !self.acknowledge_reply || self.reply_to.is_some(),
             "acknowledge_reply requires reply_to"
@@ -723,6 +740,9 @@ pub enum ChannelChangeKind {
     Membership,
     /// The authenticated caller's read position advanced.
     ReadPosition,
+    /// A form's state changed or the launch that asked ended. Sent only to subscribers
+    /// that opted in.
+    Question,
 }
 
 /// Durable change metadata; contains no message body or notification delivery request.
@@ -733,6 +753,20 @@ pub struct ChannelChange {
     pub sequence: u64,
     /// Kind of record to refresh.
     pub kind: ChannelChangeKind,
+    /// Post to read again, present exactly for [`ChannelChangeKind::Question`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+}
+
+impl ChannelChange {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(self.sequence > 0, "zero channel change sequence");
+        ensure!(
+            (self.kind == ChannelChangeKind::Question) == self.message_id.is_some(),
+            "only a question change identifies its message"
+        );
+        valid_optional_id(self.message_id.as_ref())
+    }
 }
 
 /// Channel discovery metadata and the requesting participant's read position.
@@ -767,6 +801,15 @@ pub struct ChannelSummary {
     /// `unread_attention` when the count is zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unread_attention_count: u32,
+    /// Forms waiting for the user. Reading the channel doesn't change them. Absent when
+    /// there are none, for agents and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_questions: Option<OpenQuestions>,
+    /// Change-stream position of the latest [`ChannelChangeKind::Question`], or zero. A
+    /// reader whose [`ChannelCursor`] is older can find the affected posts with
+    /// [`ChannelRequest::Subscribe`]. Zero for agents and from older peers.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub question_change: u64,
 }
 
 /// A durable position in one session's user channel catalog.
@@ -932,6 +975,12 @@ pub struct ChannelMessage {
     /// Author's selected or last-used model when admitted, not a claim about generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_model: Option<std::sync::Arc<crate::HarnessModel>>,
+    /// Questions this post asks. Sent only to readers that opted in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_form: Option<Box<QuestionForm>>,
+    /// Form this post answers. Sent only to readers that opted in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_answer: Option<Box<AnsweredQuestion>>,
 }
 
 impl ChannelMessage {
@@ -979,6 +1028,14 @@ impl ChannelMessage {
                     + model.label.as_ref().map_or(0, String::len)
             })
             + self
+                .question_form
+                .as_ref()
+                .map_or(0, |form| form.content_bytes())
+            + self
+                .question_answer
+                .as_ref()
+                .map_or(0, |answer| answer.content_bytes())
+            + self
                 .attachment_spans
                 .iter()
                 .map(|span| size_of::<u32>() * 2 + span.attachment_id.as_ref().len())
@@ -1000,6 +1057,36 @@ impl ChannelMessage {
                             .map_or(0, AttachmentFile::content_bytes)
                 })
                 .sum::<usize>()
+    }
+
+    pub(crate) fn validate_questions(&self) -> Result<()> {
+        let message = &self.message;
+        if let Some(form) = &self.question_form {
+            ensure!(
+                message.author.kind == ParticipantKind::Agent
+                    && message.intent == PostIntent::Question,
+                "a form requires an agent's question"
+            );
+            form.validate(&self.text)?;
+            ensure!(
+                message
+                    .mention_spans
+                    .iter()
+                    .map(|span| span.end)
+                    .chain(self.attachment_spans.iter().map(|span| span.end))
+                    .all(|end| end <= form.fallback_start),
+                "the Markdown version of a form cannot be annotated"
+            );
+        }
+        if let Some(answer) = &self.question_answer {
+            ensure!(
+                message.author.kind == ParticipantKind::User
+                    && message.reply_to.as_ref() == Some(&answer.question),
+                "an answer must be the user's reply to its question"
+            );
+            answer.validate()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_attachments(&self) -> Result<()> {
@@ -1135,6 +1222,10 @@ pub enum ChannelRequest {
         /// events stay readable but are projected as agent posts for legacy decoders.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_events: bool,
+        /// Opt in to structured questions and answers. Without it, only their Markdown
+        /// version in the message text is returned.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_questions: bool,
     },
     /// Read one message, without moving the caller's read position.
     Read {
@@ -1152,6 +1243,10 @@ pub enum ChannelRequest {
         /// events stay readable but are projected as agent posts for legacy decoders.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_events: bool,
+        /// Opt in to structured questions and answers. Without it, only their Markdown
+        /// version in the message text is returned.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_questions: bool,
     },
     /// Advance this participant's read position, independent of notification delivery.
     MarkRead {
@@ -1170,6 +1265,9 @@ pub enum ChannelRequest {
         limit: u16,
         /// At most [`MAX_WAIT_MS`], with zero for an immediate read.
         wait_ms: u32,
+        /// Opt in to [`ChannelChangeKind::Question`], which legacy decoders cannot read.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_questions: bool,
     },
     /// Validate and store one immutable raster attachment.
     /// Unposted uploads expire after 24 hours and share a 64 MiB session-wide budget.
@@ -1281,6 +1379,18 @@ pub enum ChannelRequest {
         channel_id: ChannelId,
         /// Exact immutable resource to preview.
         attachment_id: AttachmentId,
+    },
+    /// Answer, dismiss or withdraw a form under the caller's authenticated identity.
+    /// After an unknown outcome, repeat the identical request or read the message.
+    ResolveQuestion {
+        /// Exact owning channel.
+        channel_id: ChannelId,
+        /// Post that asked.
+        message_id: MessageId,
+        /// Caller-chosen key; repeat only for an identical request.
+        idempotency_key: String,
+        /// Requested change.
+        action: QuestionAction,
     },
 }
 
@@ -1451,6 +1561,11 @@ pub enum ChannelResponse {
         )]
         bytes: Option<bytes::Bytes>,
     },
+    /// Outcome of [`ChannelRequest::ResolveQuestion`].
+    QuestionResolved {
+        /// Whether the submission was committed, and the form's state.
+        receipt: QuestionReceipt,
+    },
 }
 
 impl fmt::Debug for ChannelResponse {
@@ -1474,6 +1589,7 @@ impl fmt::Debug for ChannelResponse {
             Self::CatalogReset {} => "CatalogReset",
             Self::UserRoster { .. } => "UserRoster",
             Self::AttachmentResolved { .. } => "AttachmentResolved",
+            Self::QuestionResolved { .. } => "QuestionResolved",
         };
         f.debug_struct(variant).finish_non_exhaustive()
     }
@@ -1752,6 +1868,10 @@ impl ChannelRequest {
                     "acknowledge_reply requires agent authority"
                 );
                 ensure!(
+                    post.questions.is_empty(),
+                    "questions require agent authority"
+                );
+                ensure!(
                     bindings.len() <= post.mentions.len(),
                     "channel mention binding count exceeds mention count"
                 );
@@ -1798,6 +1918,7 @@ impl ChannelRequest {
                 after,
                 limit,
                 wait_ms,
+                ..
             } => {
                 valid_id(channel_id.as_ref())?;
                 ensure!(
@@ -1829,6 +1950,17 @@ impl ChannelRequest {
             } => {
                 valid_id(channel_id.as_ref())?;
                 valid_id(attachment_id.as_ref())
+            }
+            Self::ResolveQuestion {
+                channel_id,
+                message_id,
+                idempotency_key,
+                action,
+            } => {
+                valid_id(channel_id.as_ref())?;
+                valid_id(message_id.as_ref())?;
+                valid_id(idempotency_key)?;
+                action.validate()
             }
             Self::CatalogSnapshot { after, limit } => {
                 if let Some(page) = after {
@@ -1871,8 +2003,8 @@ impl ChannelRequest {
     }
 }
 
-fn is_zero(value: &u32) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 fn valid_mention_spans<'a>(

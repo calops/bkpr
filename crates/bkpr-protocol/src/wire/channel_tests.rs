@@ -50,6 +50,8 @@ fn summary() -> ChannelSummary {
         direct: false,
         role_thread: None,
         unread_attention_count: 2,
+        open_questions: None,
+        question_change: 0,
     }
 }
 
@@ -191,6 +193,8 @@ fn renderable_message() -> ChannelMessage {
         current_delegation: None,
         author_harness: None,
         author_model: None,
+        question_form: None,
+        question_answer: None,
     }
 }
 
@@ -228,6 +232,7 @@ fn post() -> ChannelPost {
         mention_spans: Vec::new(),
         source: None,
         acknowledge_reply: false,
+        questions: Vec::new(),
     }
 }
 
@@ -339,6 +344,7 @@ fn legacy_channel_requests_cannot_receive_or_replace_unknown_settings() {
                 after: None,
                 limit: 1,
                 wait_ms: 0,
+                supports_questions: false,
             },
             false,
         ),
@@ -516,6 +522,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
         ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             channel_id: channel(),
             before: Some(8),
             after: None,
@@ -525,6 +532,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
         ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             channel_id: channel(),
             before: None,
             after: Some(0),
@@ -534,6 +542,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
         ChannelRequest::Read {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             channel_id: channel(),
             message_id: message_id(),
             supports_file_attachments: true,
@@ -547,12 +556,14 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             after: None,
             limit: 5,
             wait_ms: 0,
+            supports_questions: false,
         },
         ChannelRequest::Subscribe {
             channel_id: channel(),
             after: Some(cursor(0)),
             limit: 5,
             wait_ms: MAX_WAIT_MS,
+            supports_questions: false,
         },
         ChannelRequest::UploadAttachment {
             channel_id: channel(),
@@ -972,6 +983,7 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
             changes: vec![ChannelChange {
                 sequence: 10,
                 kind: ChannelChangeKind::Post,
+                message_id: None,
             }],
             more: true,
             status: ChannelSubscriptionStatus::Active,
@@ -1074,6 +1086,8 @@ fn native_channel_summary_rejects_inconsistent_unread_attention_counts() {
             read_through: 4,
             unread_attention,
             unread_attention_count: count,
+            open_questions: None,
+            question_change: 0,
             ..summary()
         };
         let mut codec = Codec::new();
@@ -1111,6 +1125,8 @@ fn native_channel_summary_rejects_inconsistent_unread_attention_counts() {
             false,
             None::<Offset<g::RoleThread>>,
             count,
+            None::<Offset<g::OpenQuestions>>,
+            0,
         );
         let channels = b.create_vector([summary_offset]);
         let listed = g::ChannelResponseListed::create(&mut b, channels, None::<Offset<str>>);
@@ -1138,6 +1154,8 @@ fn direct_channel_summary_round_trips_and_legacy_json_defaults_to_shared() {
         serde_json::from_value::<ChannelSummary>(missing_count).unwrap(),
         ChannelSummary {
             unread_attention_count: 0,
+            open_questions: None,
+            question_change: 0,
             ..channel.clone()
         }
     );
@@ -1307,16 +1325,19 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
             }),
             limit: 1,
             wait_ms: 0,
+            supports_questions: false,
         },
         ChannelRequest::Subscribe {
             channel_id: channel(),
             after: None,
             limit: 1,
             wait_ms: MAX_WAIT_MS + 1,
+            supports_questions: false,
         },
         ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             channel_id: channel(),
             before: None,
             after: None,
@@ -1326,6 +1347,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
         ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             channel_id: channel(),
             before: Some(9),
             after: Some(0),
@@ -1335,6 +1357,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
         ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             channel_id: channel(),
             before: Some(0),
             after: None,
@@ -1433,6 +1456,7 @@ fn channel_source_requires_only_two_exact_bounded_ids() {
             Some(source),
             false,
             None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+            None::<Offset<[Offset<g::Question>]>>,
         );
         let post = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, post);
@@ -1496,6 +1520,7 @@ fn native_fenced_user_post_rejects_missing_generation_without_becoming_legacy_po
         None::<Offset<g::ChannelSource>>,
         false,
         None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+        None::<Offset<[Offset<g::Question>]>>,
     );
     let binding = g::ChannelMentionBinding::create(&mut b, participant, launch, 0);
     let bindings = b.create_vector([binding]);
@@ -1801,6 +1826,7 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
             ChannelRequest::History {
                 supports_attachment_spans: false,
                 supports_events: false,
+                supports_questions: false,
                 channel_id: channel(),
                 before: None,
                 after: None,
@@ -1813,6 +1839,7 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
             ChannelRequest::Read {
                 supports_attachment_spans: false,
                 supports_events: false,
+                supports_questions: false,
                 channel_id: channel(),
                 message_id: message_id(),
                 supports_file_attachments: false,
@@ -1998,6 +2025,8 @@ fn native_history_budgets_each_expanded_file_descriptor() {
         None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
         None::<g::HarnessKind>,
         None::<Offset<g::HarnessModel>>,
+        None::<Offset<g::QuestionForm>>,
+        None::<Offset<g::AnsweredQuestion>>,
     );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let channel = b.create_string("channel");
@@ -2071,6 +2100,8 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         current_delegation: None,
         author_harness: None,
         author_model: None,
+        question_form: None,
+        question_answer: None,
     };
     message.text = "x".repeat(MAX_HISTORY_BYTES / count - message.content_bytes());
     let history = |message: &ChannelMessage| {
@@ -2130,6 +2161,8 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
         None::<g::HarnessKind>,
         None::<Offset<g::HarnessModel>>,
+        None::<Offset<g::QuestionForm>>,
+        None::<Offset<g::AnsweredQuestion>>,
     );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let cursor = g::ChannelCursor::create(&mut b, id, count as u64);
@@ -2511,6 +2544,7 @@ fn native_post_rejects_malformed_mention_spans() {
             None::<Offset<g::ChannelSource>>,
             false,
             None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+            None::<Offset<[Offset<g::Question>]>>,
         );
         let request = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, request);
@@ -2585,6 +2619,8 @@ fn native_summary_checks_spans_against_body_only_when_present() {
                 None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
                 None::<g::HarnessKind>,
                 None::<Offset<g::HarnessModel>>,
+                None::<Offset<g::QuestionForm>>,
+                None::<Offset<g::AnsweredQuestion>>,
             );
             let response = g::ChannelResponseMessage::create(&mut b, message);
             g::ChannelResponse::create_channel_response_message(&mut b, response)
@@ -2728,4 +2764,392 @@ fn stored_events_source_stays_readable_but_new_posts_need_an_exact_channel() {
     assert!(
         matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message { message: actual })) if *actual == message)
     );
+}
+
+fn questions() -> Vec<Question> {
+    serde_json::from_value(json!([
+        {"id": "place", "ask": "Where?", "kind": "one", "other": false,
+            "options": [{"label": "Above", "detail": "Close"}, {"label": "Below"}]},
+        {"id": "note", "ask": "Why?", "kind": "text", "optional": true}
+    ]))
+    .unwrap()
+}
+
+fn answers() -> QuestionAnswers {
+    serde_json::from_value(json!({
+        "place": {"selected": ["Above"]}, "note": {"text": "two\nlines"}
+    }))
+    .unwrap()
+}
+
+fn question_post() -> ChannelPost {
+    ChannelPost {
+        intent: PostIntent::Question,
+        questions: questions(),
+        ..post()
+    }
+}
+
+fn asker() -> Participant {
+    Participant {
+        id: ParticipantId("stable-agent".into()),
+        kind: ParticipantKind::Agent,
+        display_name: "Mira".into(),
+    }
+}
+
+fn question_states() -> [QuestionState; 4] {
+    [
+        QuestionState::Open,
+        QuestionState::Answered {
+            answer_id: MessageId("answer".into()),
+            at_ms: 88,
+            answers: answers(),
+        },
+        QuestionState::Dismissed { at_ms: 89 },
+        QuestionState::Withdrawn {
+            at_ms: 90,
+            reason: Some("Answered by email".into()),
+        },
+    ]
+}
+
+fn question_message(state: QuestionState) -> ChannelMessage {
+    let (text, fallback_start) = Question::append_markdown(&questions(), "Détails").unwrap();
+    ChannelMessage {
+        message: MessageSummary {
+            author: asker(),
+            mentions: Vec::new(),
+            ..message()
+        },
+        text,
+        question_form: Some(Box::new(QuestionForm {
+            questions: questions(),
+            fallback_start,
+            state,
+            revision: 12,
+            author_departed: true,
+        })),
+        ..renderable_message()
+    }
+}
+
+fn answer_message() -> ChannelMessage {
+    ChannelMessage {
+        question_answer: Some(Box::new(AnsweredQuestion {
+            question: MessageId("previous".into()),
+            question_sequence: 3,
+            asker: asker(),
+            answers: answers(),
+        })),
+        ..renderable_message()
+    }
+}
+
+fn round_trip_response(response: ChannelResponse) {
+    let response = reply(response);
+    let mut codec = Codec::new();
+    let payload = codec.encode_response(&response).unwrap();
+    let (Some(Payload::Channels(decoded)), Some(Payload::Channels(expected))) =
+        (decode_response(payload).unwrap().result, response.result)
+    else {
+        panic!("expected channel responses")
+    };
+    assert_eq!(decoded, expected);
+    let json = serde_json::to_value(&expected).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ChannelResponse>(json).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn posts_with_questions_are_refused_by_older_daemons() {
+    for (post, questions) in [(post(), false), (question_post(), true)] {
+        let request = Request::new(Operation::Channels {
+            request: ChannelRequest::Post {
+                channel_id: channel(),
+                post: post.clone(),
+            },
+        });
+        let mut codec = Codec::new();
+        let payload = codec.encode_request(&request).unwrap();
+        let frame = encode_frame(Kind::Request, payload).unwrap();
+        let header = &frame[..HEADER_LEN];
+        assert!(framing::frame_payload_len(header, Kind::Request, MAX_REQUEST).is_ok());
+        assert_eq!(
+            framing::frame_payload_len_with_capabilities(
+                header,
+                Kind::Request,
+                MAX_REQUEST,
+                SUPPORTED_CAPABILITIES,
+            )
+            .is_err(),
+            questions
+        );
+        let Operation::Channels {
+            request: ChannelRequest::Post { post: decoded, .. },
+        } = decode_request(payload).unwrap().operation
+        else {
+            panic!("expected post")
+        };
+        assert_eq!(decoded, post);
+        let json = serde_json::to_value(&post).unwrap();
+        assert_eq!(json.get("questions").is_some(), questions);
+        assert_eq!(serde_json::from_value::<ChannelPost>(json).unwrap(), post);
+    }
+}
+
+#[test]
+fn only_a_question_from_an_agent_to_a_shared_channel_can_carry_a_form() {
+    ChannelPost {
+        text: String::new(),
+        attachments: Vec::new(),
+        ..question_post()
+    }
+    .validate()
+    .unwrap();
+    for intent in [PostIntent::Note, PostIntent::Report] {
+        assert!(
+            ChannelPost {
+                intent,
+                ..question_post()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    let fits = "x".repeat(MAX_POST_BYTES);
+    assert!(
+        ChannelPost {
+            text: fits,
+            ..question_post()
+        }
+        .validate()
+        .is_err()
+    );
+    let mut codec = Codec::new();
+    for operation in [
+        Operation::Channels {
+            request: ChannelRequest::PostUser {
+                channel_id: channel(),
+                post: question_post(),
+                bindings: vec![mention_binding()],
+            },
+        },
+        Operation::Agent {
+            launch_id: "caller".into(),
+            token: "secret".into(),
+            guard: None,
+            request: crate::AgentRequest::ChannelDirectPost {
+                launch_id: "peer".into(),
+                post: Box::new(question_post()),
+            },
+        },
+    ] {
+        assert!(codec.encode_request(&Request::new(operation)).is_err());
+    }
+}
+
+#[test]
+fn question_actions_round_trip_as_mutations() {
+    for action in [
+        QuestionAction::Answer { answers: answers() },
+        QuestionAction::Dismiss {},
+        QuestionAction::Withdraw {
+            reason: Some("Not needed".into()),
+        },
+        QuestionAction::Withdraw { reason: None },
+    ] {
+        let request = ChannelRequest::ResolveQuestion {
+            channel_id: channel(),
+            message_id: message_id(),
+            idempotency_key: "attempt".into(),
+            action,
+        };
+        assert!(!request.is_observational());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ChannelRequest>(json).unwrap(),
+            request
+        );
+        let mut codec = Codec::new();
+        let payload = codec
+            .encode_request(&Request::new(Operation::Channels {
+                request: request.clone(),
+            }))
+            .unwrap();
+        let Operation::Channels { request: decoded } = decode_request(payload).unwrap().operation
+        else {
+            panic!("expected channel request")
+        };
+        assert_eq!(decoded, request);
+    }
+}
+
+#[test]
+fn question_state_round_trips_on_messages_and_receipts() {
+    for state in question_states() {
+        round_trip_response(ChannelResponse::Message {
+            message: Box::new(question_message(state.clone())),
+        });
+        round_trip_response(ChannelResponse::QuestionResolved {
+            receipt: QuestionReceipt {
+                channel_id: channel(),
+                message_id: message_id(),
+                accepted: false,
+                state,
+                revision: 12,
+                author_departed: true,
+                wake_count: 0,
+            },
+        });
+    }
+    round_trip_response(ChannelResponse::Message {
+        message: Box::new(answer_message()),
+    });
+}
+
+#[test]
+fn forms_and_answers_cannot_be_claimed_by_other_posts() {
+    let mut user_form = question_message(QuestionState::Open);
+    user_form.message.author = participant();
+    let mut split_character = question_message(QuestionState::Open);
+    split_character
+        .question_form
+        .as_mut()
+        .unwrap()
+        .fallback_start = 2;
+    let mut no_fallback = question_message(QuestionState::Open);
+    no_fallback.question_form.as_mut().unwrap().fallback_start = no_fallback.text.len() as u32;
+    let mut agent_answer = answer_message();
+    agent_answer.message.author = asker();
+    let mut other_target = answer_message();
+    other_target.message.reply_to = Some(MessageId("elsewhere".into()));
+    for message in [
+        user_form,
+        split_character,
+        no_fallback,
+        agent_answer,
+        other_target,
+    ] {
+        let response = reply(ChannelResponse::Message {
+            message: Box::new(message),
+        });
+        assert!(Codec::new().encode_response(&response).is_err());
+    }
+}
+
+#[test]
+fn question_receipts_cannot_contradict_their_state() {
+    let receipt = |accepted, state, wake_count| {
+        reply(ChannelResponse::QuestionResolved {
+            receipt: QuestionReceipt {
+                channel_id: channel(),
+                message_id: message_id(),
+                accepted,
+                state,
+                revision: 1,
+                author_departed: false,
+                wake_count,
+            },
+        })
+    };
+    let mut codec = Codec::new();
+    let dismissed = QuestionState::Dismissed { at_ms: 1 };
+    assert!(
+        codec
+            .encode_response(&receipt(true, dismissed.clone(), 1))
+            .is_ok()
+    );
+    assert!(
+        codec
+            .encode_response(&receipt(false, dismissed, 1))
+            .is_err()
+    );
+    assert!(
+        codec
+            .encode_response(&receipt(true, QuestionState::Open, 0))
+            .is_err()
+    );
+}
+
+#[test]
+fn channel_summary_reports_open_questions_apart_from_unread_attention() {
+    let summary = ChannelSummary {
+        read_through: 9,
+        unread_attention: false,
+        unread_attention_count: 0,
+        open_questions: Some(OpenQuestions {
+            count: 2,
+            oldest: message_id(),
+            oldest_sequence: 4,
+            needs_attention: true,
+        }),
+        question_change: 31,
+        ..summary()
+    };
+    round_trip_response(ChannelResponse::Channel {
+        channel: summary.clone(),
+    });
+    let json = serde_json::to_value(ChannelSummary {
+        open_questions: None,
+        question_change: 0,
+        ..summary
+    })
+    .unwrap();
+    assert!(json.get("open_questions").is_none() && json.get("question_change").is_none());
+}
+
+#[test]
+fn question_changes_identify_their_message() {
+    let changes = |kind, message_id| ChannelResponse::Changes {
+        cursor: cursor(8),
+        changes: vec![ChannelChange {
+            sequence: 8,
+            kind,
+            message_id,
+        }],
+        more: false,
+        status: ChannelSubscriptionStatus::Active,
+    };
+    round_trip_response(changes(ChannelChangeKind::Question, Some(message_id())));
+    for invalid in [
+        changes(ChannelChangeKind::Question, None),
+        changes(ChannelChangeKind::Post, Some(message_id())),
+    ] {
+        assert!(Codec::new().encode_response(&reply(invalid)).is_err());
+    }
+}
+
+#[test]
+fn native_answers_reject_a_question_answered_twice() {
+    let mut b = Builder::new();
+    let answer = |b: &mut Builder| {
+        let id = b.create_string("place");
+        let text = b.create_string("text");
+        g::QuestionAnswer::create(
+            b,
+            id,
+            None::<Offset<[Offset<str>]>>,
+            None::<Offset<str>>,
+            text,
+        )
+    };
+    let answers = [answer(&mut b), answer(&mut b)];
+    let answers = b.create_vector(answers.as_slice());
+    let action = g::QuestionActionAnswer::create(&mut b, answers);
+    let action = g::QuestionAction::create_question_action_answer(&mut b, action);
+    let channel = b.create_string("channel");
+    let message = b.create_string("message");
+    let key = b.create_string("key");
+    let resolve = g::ChannelRequestResolveQuestion::create(&mut b, channel, message, key, action);
+    let request = g::ChannelRequest::create_channel_request_resolve_question(&mut b, resolve);
+    let channels = g::OperationChannels::create(&mut b, request, false, false);
+    let operation = g::Operation::create_operation_channels(&mut b, channels);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
+    let error = decode_request(b.finish(root, None))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("duplicate answer"), "{error}");
 }

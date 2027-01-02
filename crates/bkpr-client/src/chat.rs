@@ -421,6 +421,7 @@ impl Job {
                         supports_file_attachments: true,
                         supports_attachment_spans: true,
                         supports_events: true,
+                        supports_questions: false,
                     },
                 })?;
                 let Payload::Channels(ChannelResponse::History {
@@ -2585,6 +2586,7 @@ impl Chat {
                     Job::Request(ChannelRequest::History {
                         supports_attachment_spans: true,
                         supports_events: true,
+                        supports_questions: false,
                         supports_file_attachments: true,
                         channel_id: channel.clone(),
                         before,
@@ -3335,6 +3337,8 @@ pub(super) mod tests {
             direct: false,
             role_thread: None,
             unread_attention_count: 0,
+            open_questions: None,
+            question_change: 0,
         }
     }
 
@@ -4035,6 +4039,8 @@ pub(super) mod tests {
                 current_delegation: None,
                 author_harness: None,
                 author_model: None,
+                question_form: None,
+                question_answer: None,
             },
         ));
         id
@@ -4110,6 +4116,8 @@ pub(super) mod tests {
                             current_delegation: None,
                             author_harness: None,
                             author_model: None,
+                            question_form: None,
+                            question_answer: None,
                         },
                     ));
                 let mouse = MouseEvent {
@@ -4166,6 +4174,8 @@ pub(super) mod tests {
                             current_delegation: None,
                             author_harness: None,
                             author_model: None,
+                            question_form: None,
+                            question_answer: None,
                         }
                     )],
                     older: false,
@@ -4268,6 +4278,8 @@ pub(super) mod tests {
             current_delegation: None,
             author_harness: None,
             author_model: None,
+            question_form: None,
+            question_answer: None,
         };
         let history = &mut chat.active.as_mut().unwrap().history;
         history
@@ -4597,6 +4609,8 @@ pub(super) mod tests {
                 current_delegation: None,
                 author_harness: None,
                 author_model: None,
+                question_form: None,
+                question_answer: None,
             },
         );
         let page = Completion::History {

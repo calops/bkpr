@@ -680,6 +680,7 @@ impl ChannelToolRequest {
             } => ChannelRequest::History {
                 supports_attachment_spans: false,
                 supports_events: true,
+                supports_questions: false,
                 supports_file_attachments: true,
                 channel_id,
                 before,

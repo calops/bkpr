@@ -505,11 +505,21 @@ impl ChannelEngine {
         routes: ChannelRoutes<'_>,
     ) -> Result<(ChannelResponse, bool)> {
         request.validate()?;
+        // Refused before any effect: nothing stores, routes or reports form state yet.
+        ensure!(
+            !match &request {
+                ChannelRequest::Post { post, .. } => !post.questions.is_empty(),
+                ChannelRequest::ResolveQuestion { .. } => true,
+                _ => false,
+            },
+            "this Bkpr daemon does not support structured questions"
+        );
         if let ChannelRequest::Subscribe {
             channel_id,
             after,
             limit,
             wait_ms,
+            ..
         } = request
         {
             let started = Instant::now();

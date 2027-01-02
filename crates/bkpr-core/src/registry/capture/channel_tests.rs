@@ -578,6 +578,7 @@ fn history(id: &ChannelId) -> ChannelRequest {
     ChannelRequest::History {
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -600,6 +601,7 @@ fn post(id: &ChannelId, text: &str, intent: PostIntent) -> ChannelRequest {
             attachments: Vec::new(),
             source: None,
             acknowledge_reply: false,
+            questions: Vec::new(),
         },
     }
 }
@@ -1118,6 +1120,7 @@ fn direct_note_mentioning_the_user_reaches_the_host_as_an_openable_message() {
         ChannelRequest::Read {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             supports_file_attachments: true,
             channel_id: source.channel_id.clone(),
             message_id: source.message_id.clone(),
@@ -1867,6 +1870,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
             ChannelRequest::Read {
                 supports_attachment_spans: false,
                 supports_events: false,
+                supports_questions: false,
                 supports_file_attachments: true,
                 channel_id: exact_id,
                 message_id: message_id.clone(),
@@ -1887,6 +1891,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
                     supports_file_attachments: true,
                     supports_attachment_spans: false,
                     supports_events: false,
+                    supports_questions: false,
                     channel_id: selector,
                     message_id,
                 },
@@ -2683,6 +2688,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
                 ),
                 source: None,
                 acknowledge_reply: true,
+                questions: Vec::new(),
             },
         },
     )
@@ -2717,6 +2723,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         ChannelRequest::History {
             supports_attachment_spans: false,
             supports_events: false,
+            supports_questions: false,
             supports_file_attachments: true,
             channel_id: desk.clone(),
             before: None,
@@ -4342,6 +4349,7 @@ fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {
             attachments: Vec::new(),
             source: None,
             acknowledge_reply: false,
+            questions: Vec::new(),
         }),
     }
 }

@@ -387,6 +387,7 @@ pub async fn post_channel(
                 mention_spans: mentions.spans,
                 source: None,
                 acknowledge_reply: false,
+                questions: Vec::new(),
             },
             bindings: mentions.bindings,
         };
@@ -1035,6 +1036,7 @@ fn history_operation(channel_id: &ChannelId, bound: HistoryBound, limit: u16) ->
         request: ChannelRequest::History {
             supports_attachment_spans: true,
             supports_events: true,
+            supports_questions: false,
             channel_id: channel_id.clone(),
             before,
             after,
@@ -1426,6 +1428,7 @@ async fn observe_channel(
                         after: Some(cursor),
                         limit: MAX_PAGE_LIMIT,
                         wait_ms: if awaiting_status { 0 } else { MAX_WAIT_MS },
+                        supports_questions: false,
                     },
                 },
             )
@@ -1984,6 +1987,8 @@ mod tests {
                     direct: false,
                     role_thread: None,
                     unread_attention_count: 0,
+                    open_questions: None,
+                    question_change: 0,
                 })
                 .collect(),
             next_after: next_after.map(|id| ChannelId(id.into())),
@@ -2085,6 +2090,7 @@ mod tests {
                 }),
                 limit: MAX_PAGE_LIMIT,
                 wait_ms,
+                supports_questions: false,
             },
         }
     }
@@ -2674,6 +2680,7 @@ mod tests {
             mention_spans: Vec::new(),
             source: None,
             acknowledge_reply: false,
+            questions: Vec::new(),
         }
     }
 
@@ -3091,6 +3098,8 @@ mod tests {
                     current_delegation: None,
                     author_harness: None,
                     author_model: None,
+                    question_form: None,
+                    question_answer: None,
                 })
                 .collect(),
             next_before,
@@ -3506,7 +3515,11 @@ mod tests {
             },
             changes: changes
                 .iter()
-                .map(|&(sequence, kind)| ChannelChange { sequence, kind })
+                .map(|&(sequence, kind)| ChannelChange {
+                    sequence,
+                    kind,
+                    message_id: None,
+                })
                 .collect(),
             more,
             status,

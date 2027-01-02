@@ -40439,11 +40439,14 @@ unsafe impl ::planus::VectorWrite<AttachmentMediaType> for AttachmentMediaType {
         /// The variant `ReadPosition` in the enum `ChannelChangeKind`
         ReadPosition = 3,
     
+        /// The variant `Question` in the enum `ChannelChangeKind`
+        Question = 4,
+    
 }
 
 impl ChannelChangeKind {
     /// Array containing all valid variants of ChannelChangeKind
-    pub const ENUM_VALUES: [Self; 4] = [Self::Post,Self::Settings,Self::Membership,Self::ReadPosition,];
+    pub const ENUM_VALUES: [Self; 5] = [Self::Post,Self::Settings,Self::Membership,Self::ReadPosition,Self::Question,];
 }
 
 impl ::core::convert::TryFrom<u8> for ChannelChangeKind {
@@ -40456,6 +40459,7 @@ impl ::core::convert::TryFrom<u8> for ChannelChangeKind {
             1 => ::core::result::Result::Ok(ChannelChangeKind::Settings),
             2 => ::core::result::Result::Ok(ChannelChangeKind::Membership),
             3 => ::core::result::Result::Ok(ChannelChangeKind::ReadPosition),
+            4 => ::core::result::Result::Ok(ChannelChangeKind::Question),
             
 
             _ => ::core::result::Result::Err(::planus::errors::UnknownEnumTagKind { tag: value as i128 }),
@@ -40572,10 +40576,161 @@ unsafe impl ::planus::VectorWrite<ChannelChangeKind> for ChannelChangeKind {
 }
 
     
+/// The enum `QuestionKind` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Enum `QuestionKind` in the file `crates/bkpr-protocol/src/wire/native.fbs:379`
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum QuestionKind {
+    
+        /// The variant `One` in the enum `QuestionKind`
+        One = 0,
+    
+        /// The variant `Many` in the enum `QuestionKind`
+        Many = 1,
+    
+        /// The variant `YesNo` in the enum `QuestionKind`
+        YesNo = 2,
+    
+        /// The variant `Text` in the enum `QuestionKind`
+        Text = 3,
+    
+}
+
+impl QuestionKind {
+    /// Array containing all valid variants of QuestionKind
+    pub const ENUM_VALUES: [Self; 4] = [Self::One,Self::Many,Self::YesNo,Self::Text,];
+}
+
+impl ::core::convert::TryFrom<u8> for QuestionKind {
+    type Error = ::planus::errors::UnknownEnumTagKind;
+    #[inline]
+    fn try_from(value: u8) -> ::core::result::Result<Self, ::planus::errors::UnknownEnumTagKind> {
+        #[allow(clippy::match_single_binding)]
+        match value {
+            0 => ::core::result::Result::Ok(QuestionKind::One),
+            1 => ::core::result::Result::Ok(QuestionKind::Many),
+            2 => ::core::result::Result::Ok(QuestionKind::YesNo),
+            3 => ::core::result::Result::Ok(QuestionKind::Text),
+            
+
+            _ => ::core::result::Result::Err(::planus::errors::UnknownEnumTagKind { tag: value as i128 }),
+        }
+    }
+}
+
+impl ::core::convert::From<QuestionKind> for u8 {
+    #[inline]
+    fn from(value: QuestionKind) -> Self {
+        value as u8
+    }
+}
+
+/// # Safety
+/// The Planus compiler correctly calculates `ALIGNMENT` and `SIZE`.
+unsafe impl ::planus::Primitive for QuestionKind {
+    const ALIGNMENT: usize = 1;
+    const SIZE: usize = 1;
+}
+
+impl ::planus::WriteAsPrimitive<QuestionKind> for QuestionKind {
+    #[inline]
+    fn write<const N: usize>(&self, cursor: ::planus::Cursor<'_, N>, buffer_position: u32) {
+        (*self as u8).write(cursor, buffer_position);
+    }
+}
+
+impl ::planus::WriteAs<QuestionKind> for QuestionKind {
+    type Prepared = Self;
+
+    #[inline]
+    fn prepare(&self, _builder: &mut ::planus::Builder) -> QuestionKind {
+        *self
+    }
+}
+
+impl ::planus::WriteAsDefault<QuestionKind, QuestionKind> for QuestionKind {
+    type Prepared = Self;
+
+    #[inline]
+    fn prepare(&self, _builder: &mut ::planus::Builder, default: &QuestionKind) -> ::core::option::Option<QuestionKind> {
+        if self == default {
+            ::core::option::Option::None
+        } else {
+            ::core::option::Option::Some(*self)
+        }
+    }
+}
+
+impl ::planus::WriteAsOptional<QuestionKind> for QuestionKind {
+    type Prepared = Self;
+
+    #[inline]
+    fn prepare(&self, _builder: &mut ::planus::Builder) -> ::core::option::Option<QuestionKind> {
+        ::core::option::Option::Some(*self)
+    }
+}
+
+impl<'buf> ::planus::TableRead<'buf> for QuestionKind {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'buf>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        let n: u8 = ::planus::TableRead::from_buffer(buffer, offset)?;
+        ::core::result::Result::Ok(::core::convert::TryInto::try_into(n)?)
+    }
+}
+
+impl<'buf> ::planus::VectorReadInner<'buf> for QuestionKind {
+    type Error = ::planus::errors::UnknownEnumTag;
+    const STRIDE: usize = 1;
+    #[inline]
+    unsafe fn from_buffer(
+        buffer: ::planus::SliceWithStartOffset<'buf>,
+        offset: usize,
+    ) -> ::core::result::Result<Self, ::planus::errors::UnknownEnumTag> {let value = unsafe { *buffer.buffer.get_unchecked(offset) };let value: ::core::result::Result<Self, _> = ::core::convert::TryInto::try_into(value);
+        value.map_err(|error_kind| error_kind.with_error_location(
+            "QuestionKind",
+            "VectorRead::from_buffer",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<QuestionKind> for QuestionKind {
+    const STRIDE: usize = 1;
+
+    type Value = Self;
+
+    #[inline]
+    fn prepare(&self, _builder: &mut ::planus::Builder) -> Self {
+        *self
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[Self],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 1];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                
+                buffer_position - i as u32,
+                
+            );
+        }
+    }
+}
+
+    
 /// The enum `ChannelSubscriptionStatus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ChannelSubscriptionStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:379`
+/// * Enum `ChannelSubscriptionStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:380`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ChannelSubscriptionStatus {
     
         /// The variant `Unspecified` in the enum `ChannelSubscriptionStatus`
@@ -40722,7 +40877,7 @@ unsafe impl ::planus::VectorWrite<ChannelSubscriptionStatus> for ChannelSubscrip
 /// The table `ChannelSettings` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelSettings` in the file `crates/bkpr-protocol/src/wire/native.fbs:380`
+/// * Table `ChannelSettings` in the file `crates/bkpr-protocol/src/wire/native.fbs:381`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -41643,7 +41798,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelSettingsRef<'a> {
 /// The table `ChannelSource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelSource` in the file `crates/bkpr-protocol/src/wire/native.fbs:388`
+/// * Table `ChannelSource` in the file `crates/bkpr-protocol/src/wire/native.fbs:389`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -42032,7 +42187,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelSourceRef<'a> {
 /// The table `ChannelAttachmentSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelAttachmentSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:392`
+/// * Table `ChannelAttachmentSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:393`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -42536,10 +42691,1969 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelAttachmentSpanRef<'a> {
 }
 
     
+/// The table `QuestionOption` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionOption` in the file `crates/bkpr-protocol/src/wire/native.fbs:398`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionOption{
+    
+        /// The field `label` in the table `QuestionOption`
+        pub label: ::planus::alloc::string::String,
+        /// The field `detail` in the table `QuestionOption`
+        pub detail: ::core::option::Option<::planus::alloc::string::String>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionOption {
+    fn default() -> Self {
+        Self {
+        label: ::core::default::Default::default(),
+        detail: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl QuestionOption {
+    /// Creates a [QuestionOptionBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionOptionBuilder<()> {
+        QuestionOptionBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_label: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_detail: impl ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_label = field_label.prepare(builder);let prepared_detail = field_detail.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);if prepared_detail.is_some() {table_writer.write_entry::<::planus::Offset<str>>(1);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_label);if let ::core::option::Option::Some(prepared_detail) = prepared_detail {object_writer.write::<_, _, 4>(&prepared_detail);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionOption>> for QuestionOption {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionOption> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionOption>> for QuestionOption {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionOption>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionOption> for QuestionOption {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionOption> {
+        QuestionOption::create(
+            builder,
+        
+            
+            &self.label,
+            
+        
+            
+            &self.detail,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionOption] type.
+///
+/// Can be created using the [QuestionOption::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionOptionBuilder<State>(State);
+
+impl<
+    
+> QuestionOptionBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`label` field](QuestionOption#structfield.label).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn label<T0>(self, value: T0) -> QuestionOptionBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        QuestionOptionBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> QuestionOptionBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`detail` field](QuestionOption#structfield.detail).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn detail<T1>(self, value: T1) -> QuestionOptionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;QuestionOptionBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`detail` field](QuestionOption#structfield.detail) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn detail_as_null(self) -> QuestionOptionBuilder<(
+        
+            T0,
+        
+        (),
+    )>
+    {
+        self.detail(())
+    }
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> QuestionOptionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionOption].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionOption>
+        where Self: ::planus::WriteAsOffset<QuestionOption>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionOption>> for QuestionOptionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionOption>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionOption> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionOption>> for QuestionOptionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionOption>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionOption>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOffset<QuestionOption> for QuestionOptionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionOption> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = &self.0;QuestionOption::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionOption].
+#[derive(Copy, Clone)]
+pub struct QuestionOptionRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionOptionRef<'a> {
+    
+        /// Getter for the [`label` field](QuestionOption#structfield.label).
+        #[inline]
+        pub fn label(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "QuestionOption", "label")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`detail` field](QuestionOption#structfield.detail).
+        #[inline]
+        pub fn detail(&self) -> ::planus::Result<::core::option::Option<&'a ::core::primitive::str>> {
+            
+            
+              
+              self.0.access(1, "QuestionOption", "detail")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionOptionRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionOptionRef");
+        f.field("label", &self.label());if let ::core::option::Option::Some(field_detail) = self.detail().transpose() {
+                f.field("detail", &field_detail);
+            }
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionOptionRef<'a>> for QuestionOption {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionOptionRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            label: ::core::convert::Into::into(value.label()?),detail: 
+                                value.detail()?.map(::core::convert::Into::into)
+                            ,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionOptionRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionOptionRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionOptionRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionOption>> for QuestionOption {
+    type Value = ::planus::Offset<QuestionOption>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionOption>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionOptionRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionOptionRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `Question` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `Question` in the file `crates/bkpr-protocol/src/wire/native.fbs:402`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct Question{
+    
+        /// The field `id` in the table `Question`
+        pub id: ::planus::alloc::string::String,
+        /// The field `ask` in the table `Question`
+        pub ask: ::planus::alloc::string::String,
+        /// The field `kind` in the table `Question`
+        pub kind: self::QuestionKind,
+        /// The field `options` in the table `Question`
+        pub options: ::core::option::Option<::planus::alloc::vec::Vec<self::QuestionOption>>,
+        /// The field `other` in the table `Question`
+        pub other: bool,
+        /// The field `optional` in the table `Question`
+        pub optional: bool,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for Question {
+    fn default() -> Self {
+        Self {
+        id: ::core::default::Default::default(),
+        ask: ::core::default::Default::default(),
+        kind: self::QuestionKind::One,
+        options: ::core::default::Default::default(),
+        other: true,
+        optional: false,
+        
+        }
+    }
+}
+
+
+impl Question {
+    /// Creates a [QuestionBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionBuilder<()> {
+        QuestionBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_ask: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_kind: impl ::planus::WriteAsDefault<self::QuestionKind, self::QuestionKind>,
+        field_options: impl ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::QuestionOption>]>>,
+        field_other: impl ::planus::WriteAsDefault<bool, bool>,
+        field_optional: impl ::planus::WriteAsDefault<bool, bool>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_id = field_id.prepare(builder);let prepared_ask = field_ask.prepare(builder);let prepared_kind = field_kind.prepare(builder, &self::QuestionKind::One);let prepared_options = field_options.prepare(builder);let prepared_other = field_other.prepare(builder, &true);let prepared_optional = field_optional.prepare(builder, &false);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<16> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);if prepared_options.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::QuestionOption>]>>(3);}if prepared_kind.is_some() {table_writer.write_entry::<self::QuestionKind>(2);}if prepared_other.is_some() {table_writer.write_entry::<bool>(4);}if prepared_optional.is_some() {table_writer.write_entry::<bool>(5);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_id);object_writer.write::<_, _, 4>(&prepared_ask);if let ::core::option::Option::Some(prepared_options) = prepared_options {object_writer.write::<_, _, 4>(&prepared_options);}if let ::core::option::Option::Some(prepared_kind) = prepared_kind {object_writer.write::<_, _, 1>(&prepared_kind);}if let ::core::option::Option::Some(prepared_other) = prepared_other {object_writer.write::<_, _, 1>(&prepared_other);}if let ::core::option::Option::Some(prepared_optional) = prepared_optional {object_writer.write::<_, _, 1>(&prepared_optional);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<Question>> for Question {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<Question> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<Question>> for Question {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<Question>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<Question> for Question {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<Question> {
+        Question::create(
+            builder,
+        
+            
+            &self.id,
+            
+        
+            
+            &self.ask,
+            
+        
+            
+            self.kind,
+            
+        
+            
+            &self.options,
+            
+        
+            
+            self.other,
+            
+        
+            
+            self.optional,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [Question] type.
+///
+/// Can be created using the [Question::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionBuilder<State>(State);
+
+impl<
+    
+> QuestionBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`id` field](Question#structfield.id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn id<T0>(self, value: T0) -> QuestionBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        QuestionBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> QuestionBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`ask` field](Question#structfield.ask).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn ask<T1>(self, value: T1) -> QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;QuestionBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> QuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`kind` field](Question#structfield.kind).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn kind<T2>(self, value: T2) -> QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsDefault<self::QuestionKind, self::QuestionKind>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;QuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`kind` field](Question#structfield.kind) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn kind_as_default(self) -> QuestionBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.kind(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> QuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`options` field](Question#structfield.options).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn options<T3>(self, value: T3) -> QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::QuestionOption>]>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;QuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`options` field](Question#structfield.options) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn options_as_null(self) -> QuestionBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+        (),
+    )>
+    {
+        self.options(())
+    }
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> QuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )
+>
+{
+    /// Setter for the [`other` field](Question#structfield.other).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn other<T4>(self, value: T4) -> QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )>
+    where T4: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = self.0;QuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`other` field](Question#structfield.other) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn other_as_default(self) -> QuestionBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.other(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+> QuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )
+>
+{
+    /// Setter for the [`optional` field](Question#structfield.optional).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn optional<T5>(self, value: T5) -> QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+    )>
+    where T5: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+        ) = self.0;QuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`optional` field](Question#structfield.optional) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn optional_as_default(self) -> QuestionBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.optional(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+> QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [Question].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<Question>
+        where Self: ::planus::WriteAsOffset<Question>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<self::QuestionKind, self::QuestionKind>,
+    
+        T3: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::QuestionOption>]>>,
+    
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAs<::planus::Offset<Question>> for QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+)> {
+    type Prepared = ::planus::Offset<Question>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<Question> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<self::QuestionKind, self::QuestionKind>,
+    
+        T3: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::QuestionOption>]>>,
+    
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<Question>> for QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+)> {
+    type Prepared = ::planus::Offset<Question>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<Question>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<self::QuestionKind, self::QuestionKind>,
+    
+        T3: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::QuestionOption>]>>,
+    
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOffset<Question> for QuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<Question> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+        ) = &self.0;Question::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [Question].
+#[derive(Copy, Clone)]
+pub struct QuestionRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionRef<'a> {
+    
+        /// Getter for the [`id` field](Question#structfield.id).
+        #[inline]
+        pub fn id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "Question", "id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`ask` field](Question#structfield.ask).
+        #[inline]
+        pub fn ask(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(1, "Question", "ask")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`kind` field](Question#structfield.kind).
+        #[inline]
+        pub fn kind(&self) -> ::planus::Result<self::QuestionKind> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(2, "Question", "kind")
+              
+            
+            ?.unwrap_or(self::QuestionKind::One))
+            
+        }
+    
+        /// Getter for the [`options` field](Question#structfield.options).
+        #[inline]
+        pub fn options(&self) -> ::planus::Result<::core::option::Option<::planus::Vector<'a, ::planus::Result<self::QuestionOptionRef<'a>>>>> {
+            
+            
+              
+              self.0.access(3, "Question", "options")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`other` field](Question#structfield.other).
+        #[inline]
+        pub fn other(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(4, "Question", "other")
+              
+            
+            ?.unwrap_or(true))
+            
+        }
+    
+        /// Getter for the [`optional` field](Question#structfield.optional).
+        #[inline]
+        pub fn optional(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(5, "Question", "optional")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionRef");
+        f.field("id", &self.id());f.field("ask", &self.ask());f.field("kind", &self.kind());if let ::core::option::Option::Some(field_options) = self.options().transpose() {
+                f.field("options", &field_options);
+            }f.field("other", &self.other());f.field("optional", &self.optional());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionRef<'a>> for Question {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            id: ::core::convert::Into::into(value.id()?),ask: ::core::convert::Into::into(value.ask()?),kind: ::core::convert::TryInto::try_into(value.kind()?)?,options: 
+                            if let ::core::option::Option::Some(options) = value.options()? {
+                                ::core::option::Option::Some(options.to_vec_result()?)
+                            } else {
+                                ::core::option::Option::None
+                            }
+                        ,other: ::core::convert::TryInto::try_into(value.other()?)?,optional: ::core::convert::TryInto::try_into(value.optional()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<Question>> for Question {
+    type Value = ::planus::Offset<Question>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<Question>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `QuestionAnswer` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionAnswer` in the file `crates/bkpr-protocol/src/wire/native.fbs:410`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionAnswer{
+    
+        /// The field `question_id` in the table `QuestionAnswer`
+        pub question_id: ::planus::alloc::string::String,
+        /// The field `selected` in the table `QuestionAnswer`
+        pub selected: ::core::option::Option<::planus::alloc::vec::Vec<::planus::alloc::string::String>>,
+        /// The field `other` in the table `QuestionAnswer`
+        pub other: ::core::option::Option<::planus::alloc::string::String>,
+        /// The field `text` in the table `QuestionAnswer`
+        pub text: ::core::option::Option<::planus::alloc::string::String>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionAnswer {
+    fn default() -> Self {
+        Self {
+        question_id: ::core::default::Default::default(),
+        selected: ::core::default::Default::default(),
+        other: ::core::default::Default::default(),
+        text: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl QuestionAnswer {
+    /// Creates a [QuestionAnswerBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionAnswerBuilder<()> {
+        QuestionAnswerBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_question_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_selected: impl ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<str>]>>,
+        field_other: impl ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+        field_text: impl ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_question_id = field_question_id.prepare(builder);let prepared_selected = field_selected.prepare(builder);let prepared_other = field_other.prepare(builder);let prepared_text = field_text.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<12> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);if prepared_selected.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(1);}if prepared_other.is_some() {table_writer.write_entry::<::planus::Offset<str>>(2);}if prepared_text.is_some() {table_writer.write_entry::<::planus::Offset<str>>(3);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_question_id);if let ::core::option::Option::Some(prepared_selected) = prepared_selected {object_writer.write::<_, _, 4>(&prepared_selected);}if let ::core::option::Option::Some(prepared_other) = prepared_other {object_writer.write::<_, _, 4>(&prepared_other);}if let ::core::option::Option::Some(prepared_text) = prepared_text {object_writer.write::<_, _, 4>(&prepared_text);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionAnswer>> for QuestionAnswer {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionAnswer> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionAnswer>> for QuestionAnswer {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionAnswer>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionAnswer> for QuestionAnswer {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionAnswer> {
+        QuestionAnswer::create(
+            builder,
+        
+            
+            &self.question_id,
+            
+        
+            
+            &self.selected,
+            
+        
+            
+            &self.other,
+            
+        
+            
+            &self.text,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionAnswer] type.
+///
+/// Can be created using the [QuestionAnswer::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionAnswerBuilder<State>(State);
+
+impl<
+    
+> QuestionAnswerBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`question_id` field](QuestionAnswer#structfield.question_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_id<T0>(self, value: T0) -> QuestionAnswerBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        QuestionAnswerBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> QuestionAnswerBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`selected` field](QuestionAnswer#structfield.selected).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn selected<T1>(self, value: T1) -> QuestionAnswerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<str>]>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;QuestionAnswerBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`selected` field](QuestionAnswer#structfield.selected) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn selected_as_null(self) -> QuestionAnswerBuilder<(
+        
+            T0,
+        
+        (),
+    )>
+    {
+        self.selected(())
+    }
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> QuestionAnswerBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`other` field](QuestionAnswer#structfield.other).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn other<T2>(self, value: T2) -> QuestionAnswerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;QuestionAnswerBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`other` field](QuestionAnswer#structfield.other) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn other_as_null(self) -> QuestionAnswerBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        (),
+    )>
+    {
+        self.other(())
+    }
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> QuestionAnswerBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`text` field](QuestionAnswer#structfield.text).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn text<T3>(self, value: T3) -> QuestionAnswerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;QuestionAnswerBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`text` field](QuestionAnswer#structfield.text) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn text_as_null(self) -> QuestionAnswerBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+        (),
+    )>
+    {
+        self.text(())
+    }
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> QuestionAnswerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionAnswer].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionAnswer>
+        where Self: ::planus::WriteAsOffset<QuestionAnswer>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<str>]>>,
+    
+        T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+        T3: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionAnswer>> for QuestionAnswerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionAnswer>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionAnswer> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<str>]>>,
+    
+        T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+        T3: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionAnswer>> for QuestionAnswerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionAnswer>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionAnswer>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<str>]>>,
+    
+        T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+        T3: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOffset<QuestionAnswer> for QuestionAnswerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionAnswer> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = &self.0;QuestionAnswer::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionAnswer].
+#[derive(Copy, Clone)]
+pub struct QuestionAnswerRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionAnswerRef<'a> {
+    
+        /// Getter for the [`question_id` field](QuestionAnswer#structfield.question_id).
+        #[inline]
+        pub fn question_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "QuestionAnswer", "question_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`selected` field](QuestionAnswer#structfield.selected).
+        #[inline]
+        pub fn selected(&self) -> ::planus::Result<::core::option::Option<::planus::Vector<'a, ::planus::Result<&'a ::core::primitive::str>>>> {
+            
+            
+              
+              self.0.access(1, "QuestionAnswer", "selected")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`other` field](QuestionAnswer#structfield.other).
+        #[inline]
+        pub fn other(&self) -> ::planus::Result<::core::option::Option<&'a ::core::primitive::str>> {
+            
+            
+              
+              self.0.access(2, "QuestionAnswer", "other")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`text` field](QuestionAnswer#structfield.text).
+        #[inline]
+        pub fn text(&self) -> ::planus::Result<::core::option::Option<&'a ::core::primitive::str>> {
+            
+            
+              
+              self.0.access(3, "QuestionAnswer", "text")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionAnswerRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionAnswerRef");
+        f.field("question_id", &self.question_id());if let ::core::option::Option::Some(field_selected) = self.selected().transpose() {
+                f.field("selected", &field_selected);
+            }if let ::core::option::Option::Some(field_other) = self.other().transpose() {
+                f.field("other", &field_other);
+            }if let ::core::option::Option::Some(field_text) = self.text().transpose() {
+                f.field("text", &field_text);
+            }
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionAnswerRef<'a>> for QuestionAnswer {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionAnswerRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            question_id: ::core::convert::Into::into(value.question_id()?),selected: 
+                            if let ::core::option::Option::Some(selected) = value.selected()? {
+                                ::core::option::Option::Some(selected.to_vec_result()?)
+                            } else {
+                                ::core::option::Option::None
+                            }
+                        ,other: 
+                                value.other()?.map(::core::convert::Into::into)
+                            ,text: 
+                                value.text()?.map(::core::convert::Into::into)
+                            ,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionAnswerRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionAnswerRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionAnswerRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionAnswer>> for QuestionAnswer {
+    type Value = ::planus::Offset<QuestionAnswer>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionAnswer>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionAnswerRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionAnswerRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The table `ChannelPost` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:397`
+/// * Table `ChannelPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:416`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -42565,7 +44679,9 @@ pub struct ChannelPost{
         /// The field `acknowledge_reply` in the table `ChannelPost`
         pub acknowledge_reply: bool,
         /// The field `attachment_spans` in the table `ChannelPost`
-        pub attachment_spans: ::core::option::Option<::planus::alloc::vec::Vec<self::ChannelAttachmentSpan>>,}
+        pub attachment_spans: ::core::option::Option<::planus::alloc::vec::Vec<self::ChannelAttachmentSpan>>,
+        /// The field `questions` in the table `ChannelPost`
+        pub questions: ::core::option::Option<::planus::alloc::vec::Vec<self::Question>>,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -42582,6 +44698,7 @@ impl ::core::default::Default for ChannelPost {
         source: ::core::default::Default::default(),
         acknowledge_reply: false,
         attachment_spans: ::core::default::Default::default(),
+        questions: ::core::default::Default::default(),
         
         }
     }
@@ -42608,14 +44725,15 @@ impl ChannelPost {
         field_source: impl ::planus::WriteAsOptional<::planus::Offset<self::ChannelSource>>,
         field_acknowledge_reply: impl ::planus::WriteAsDefault<bool, bool>,
         field_attachment_spans: impl ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>,
+        field_questions: impl ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::Question>]>>,
         
-    ) -> ::planus::Offset<Self> {let prepared_idempotency_key = field_idempotency_key.prepare(builder);let prepared_text = field_text.prepare(builder);let prepared_intent = field_intent.prepare(builder, &self::PostIntent::Note);let prepared_mentions = field_mentions.prepare(builder);let prepared_reply_to = field_reply_to.prepare(builder);let prepared_attachments = field_attachments.prepare(builder);let prepared_mention_spans = field_mention_spans.prepare(builder);let prepared_source = field_source.prepare(builder);let prepared_acknowledge_reply = field_acknowledge_reply.prepare(builder, &false);let prepared_attachment_spans = field_attachment_spans.prepare(builder);
+    ) -> ::planus::Offset<Self> {let prepared_idempotency_key = field_idempotency_key.prepare(builder);let prepared_text = field_text.prepare(builder);let prepared_intent = field_intent.prepare(builder, &self::PostIntent::Note);let prepared_mentions = field_mentions.prepare(builder);let prepared_reply_to = field_reply_to.prepare(builder);let prepared_attachments = field_attachments.prepare(builder);let prepared_mention_spans = field_mention_spans.prepare(builder);let prepared_source = field_source.prepare(builder);let prepared_acknowledge_reply = field_acknowledge_reply.prepare(builder, &false);let prepared_attachment_spans = field_attachment_spans.prepare(builder);let prepared_questions = field_questions.prepare(builder);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<24> = ::core::default::Default::default();
-        table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(3);if prepared_reply_to.is_some() {table_writer.write_entry::<::planus::Offset<str>>(4);}table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(5);if prepared_mention_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelMentionSpan>]>>(6);}if prepared_source.is_some() {table_writer.write_entry::<::planus::Offset<self::ChannelSource>>(7);}if prepared_attachment_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>(9);}if prepared_intent.is_some() {table_writer.write_entry::<self::PostIntent>(2);}if prepared_acknowledge_reply.is_some() {table_writer.write_entry::<bool>(8);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<26> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(3);if prepared_reply_to.is_some() {table_writer.write_entry::<::planus::Offset<str>>(4);}table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(5);if prepared_mention_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelMentionSpan>]>>(6);}if prepared_source.is_some() {table_writer.write_entry::<::planus::Offset<self::ChannelSource>>(7);}if prepared_attachment_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>(9);}if prepared_questions.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::Question>]>>(10);}if prepared_intent.is_some() {table_writer.write_entry::<self::PostIntent>(2);}if prepared_acknowledge_reply.is_some() {table_writer.write_entry::<bool>(8);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_idempotency_key);object_writer.write::<_, _, 4>(&prepared_text);object_writer.write::<_, _, 4>(&prepared_mentions);if let ::core::option::Option::Some(prepared_reply_to) = prepared_reply_to {object_writer.write::<_, _, 4>(&prepared_reply_to);}object_writer.write::<_, _, 4>(&prepared_attachments);if let ::core::option::Option::Some(prepared_mention_spans) = prepared_mention_spans {object_writer.write::<_, _, 4>(&prepared_mention_spans);}if let ::core::option::Option::Some(prepared_source) = prepared_source {object_writer.write::<_, _, 4>(&prepared_source);}if let ::core::option::Option::Some(prepared_attachment_spans) = prepared_attachment_spans {object_writer.write::<_, _, 4>(&prepared_attachment_spans);}if let ::core::option::Option::Some(prepared_intent) = prepared_intent {object_writer.write::<_, _, 1>(&prepared_intent);}if let ::core::option::Option::Some(prepared_acknowledge_reply) = prepared_acknowledge_reply {object_writer.write::<_, _, 1>(&prepared_acknowledge_reply);}
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_idempotency_key);object_writer.write::<_, _, 4>(&prepared_text);object_writer.write::<_, _, 4>(&prepared_mentions);if let ::core::option::Option::Some(prepared_reply_to) = prepared_reply_to {object_writer.write::<_, _, 4>(&prepared_reply_to);}object_writer.write::<_, _, 4>(&prepared_attachments);if let ::core::option::Option::Some(prepared_mention_spans) = prepared_mention_spans {object_writer.write::<_, _, 4>(&prepared_mention_spans);}if let ::core::option::Option::Some(prepared_source) = prepared_source {object_writer.write::<_, _, 4>(&prepared_source);}if let ::core::option::Option::Some(prepared_attachment_spans) = prepared_attachment_spans {object_writer.write::<_, _, 4>(&prepared_attachment_spans);}if let ::core::option::Option::Some(prepared_questions) = prepared_questions {object_writer.write::<_, _, 4>(&prepared_questions);}if let ::core::option::Option::Some(prepared_intent) = prepared_intent {object_writer.write::<_, _, 1>(&prepared_intent);}if let ::core::option::Option::Some(prepared_acknowledge_reply) = prepared_acknowledge_reply {object_writer.write::<_, _, 1>(&prepared_acknowledge_reply);}
                 
             });
         }builder.current_offset()
@@ -42684,6 +44802,10 @@ impl ::planus::WriteAsOffset<ChannelPost> for ChannelPost {
         
             
             &self.attachment_spans,
+            
+        
+            
+            &self.questions,
             
         
         )
@@ -43612,6 +45734,170 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+> ChannelPostBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+    )
+>
+{
+    /// Setter for the [`questions` field](ChannelPost#structfield.questions).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn questions<T10>(self, value: T10) -> ChannelPostBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+    )>
+    where T10: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::Question>]>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+        ) = self.0;ChannelPostBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`questions` field](ChannelPost#structfield.questions) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn questions_as_null(self) -> ChannelPostBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+            T6,
+        
+            T7,
+        
+            T8,
+        
+            T9,
+        
+        (),
+    )>
+    {
+        self.questions(())
+    }
+    
+}
+
 
 
 impl<
@@ -43636,6 +45922,8 @@ impl<
     
         T9,
     
+        T10,
+    
 > ChannelPostBuilder<(
     
         T0,
@@ -43657,6 +45945,8 @@ impl<
         T8,
     
         T9,
+    
+        T10,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelPost].
@@ -43690,6 +45980,8 @@ impl<
     
         T9: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>,
     
+        T10: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::Question>]>>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelPost>> for ChannelPostBuilder<(
     
         T0,
@@ -43711,6 +46003,8 @@ impl<
         T8,
     
         T9,
+    
+        T10,
     
 )> {
     type Prepared = ::planus::Offset<ChannelPost>;
@@ -43743,6 +46037,8 @@ impl<
     
         T9: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>,
     
+        T10: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::Question>]>>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelPost>> for ChannelPostBuilder<(
     
         T0,
@@ -43764,6 +46060,8 @@ impl<
         T8,
     
         T9,
+    
+        T10,
     
 )> {
     type Prepared = ::planus::Offset<ChannelPost>;
@@ -43796,6 +46094,8 @@ impl<
     
         T9: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>,
     
+        T10: ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::Question>]>>,
+    
 > ::planus::WriteAsOffset<ChannelPost> for ChannelPostBuilder<(
     
         T0,
@@ -43817,6 +46117,8 @@ impl<
         T8,
     
         T9,
+    
+        T10,
     
 )> {
     #[inline]
@@ -43844,6 +46146,8 @@ impl<
             
                 v9,
             
+                v10,
+            
         ) = &self.0;ChannelPost::create(
             builder,
             
@@ -43866,6 +46170,8 @@ impl<
                 v8,
             
                 v9,
+            
+                v10,
             
         )
     }
@@ -44010,6 +46316,19 @@ impl<'a> ChannelPostRef<'a> {
             
         }
     
+        /// Getter for the [`questions` field](ChannelPost#structfield.questions).
+        #[inline]
+        pub fn questions(&self) -> ::planus::Result<::core::option::Option<::planus::Vector<'a, ::planus::Result<self::QuestionRef<'a>>>>> {
+            
+            
+              
+              self.0.access(10, "ChannelPost", "questions")
+              
+            
+            
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelPostRef<'a> {
@@ -44023,6 +46342,8 @@ impl<'a> ::core::fmt::Debug for ChannelPostRef<'a> {
                 f.field("source", &field_source);
             }f.field("acknowledge_reply", &self.acknowledge_reply());if let ::core::option::Option::Some(field_attachment_spans) = self.attachment_spans().transpose() {
                 f.field("attachment_spans", &field_attachment_spans);
+            }if let ::core::option::Option::Some(field_questions) = self.questions().transpose() {
+                f.field("questions", &field_questions);
             }
         f.finish()
     }
@@ -44053,6 +46374,12 @@ impl<'a> ::core::convert::TryFrom<ChannelPostRef<'a>> for ChannelPost {
                             ,acknowledge_reply: ::core::convert::TryInto::try_into(value.acknowledge_reply()?)?,attachment_spans: 
                             if let ::core::option::Option::Some(attachment_spans) = value.attachment_spans()? {
                                 ::core::option::Option::Some(attachment_spans.to_vec_result()?)
+                            } else {
+                                ::core::option::Option::None
+                            }
+                        ,questions: 
+                            if let ::core::option::Option::Some(questions) = value.questions()? {
+                                ::core::option::Option::Some(questions.to_vec_result()?)
                             } else {
                                 ::core::option::Option::None
                             }
@@ -44126,7 +46453,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelPostRef<'a> {
 /// The table `ChannelCursor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCursor` in the file `crates/bkpr-protocol/src/wire/native.fbs:409`
+/// * Table `ChannelCursor` in the file `crates/bkpr-protocol/src/wire/native.fbs:429`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -44528,7 +46855,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCursorRef<'a> {
 /// The table `ChannelRequestList` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestList` in the file `crates/bkpr-protocol/src/wire/native.fbs:410`
+/// * Table `ChannelRequestList` in the file `crates/bkpr-protocol/src/wire/native.fbs:430`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -45043,7 +47370,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListRef<'a> {
 /// The table `ChannelRequestListMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestListMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:415`
+/// * Table `ChannelRequestListMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:435`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -45558,7 +47885,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListMembersRef<'a> {
 /// The table `ChannelRequestCreate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestCreate` in the file `crates/bkpr-protocol/src/wire/native.fbs:420`
+/// * Table `ChannelRequestCreate` in the file `crates/bkpr-protocol/src/wire/native.fbs:440`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -46274,7 +48601,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestCreateRef<'a> {
 /// The table `ChannelRequestSetSettings` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestSetSettings` in the file `crates/bkpr-protocol/src/wire/native.fbs:427`
+/// * Table `ChannelRequestSetSettings` in the file `crates/bkpr-protocol/src/wire/native.fbs:447`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -46663,7 +48990,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestSetSettingsRef<'a> {
 /// The table `ChannelRequestSetMembership` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestSetMembership` in the file `crates/bkpr-protocol/src/wire/native.fbs:431`
+/// * Table `ChannelRequestSetMembership` in the file `crates/bkpr-protocol/src/wire/native.fbs:451`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -47159,7 +49486,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestSetMembershipRef<'a> {
 /// The table `ChannelRequestPost` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:436`
+/// * Table `ChannelRequestPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:456`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -47548,7 +49875,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestPostRef<'a> {
 /// The table `ChannelRequestHistory` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:440`
+/// * Table `ChannelRequestHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:460`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -47568,7 +49895,9 @@ pub struct ChannelRequestHistory{
         /// The field `supports_attachment_spans` in the table `ChannelRequestHistory`
         pub supports_attachment_spans: bool,
         /// The field `supports_events` in the table `ChannelRequestHistory`
-        pub supports_events: bool,}
+        pub supports_events: bool,
+        /// The field `supports_questions` in the table `ChannelRequestHistory`
+        pub supports_questions: bool,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -47582,6 +49911,7 @@ impl ::core::default::Default for ChannelRequestHistory {
         supports_file_attachments: false,
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         
         }
     }
@@ -47605,14 +49935,15 @@ impl ChannelRequestHistory {
         field_supports_file_attachments: impl ::planus::WriteAsDefault<bool, bool>,
         field_supports_attachment_spans: impl ::planus::WriteAsDefault<bool, bool>,
         field_supports_events: impl ::planus::WriteAsDefault<bool, bool>,
+        field_supports_questions: impl ::planus::WriteAsDefault<bool, bool>,
         
-    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_before = field_before.prepare(builder);let prepared_limit = field_limit.prepare(builder, &0);let prepared_after = field_after.prepare(builder);let prepared_supports_file_attachments = field_supports_file_attachments.prepare(builder, &false);let prepared_supports_attachment_spans = field_supports_attachment_spans.prepare(builder, &false);let prepared_supports_events = field_supports_events.prepare(builder, &false);
+    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_before = field_before.prepare(builder);let prepared_limit = field_limit.prepare(builder, &0);let prepared_after = field_after.prepare(builder);let prepared_supports_file_attachments = field_supports_file_attachments.prepare(builder, &false);let prepared_supports_attachment_spans = field_supports_attachment_spans.prepare(builder, &false);let prepared_supports_events = field_supports_events.prepare(builder, &false);let prepared_supports_questions = field_supports_questions.prepare(builder, &false);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<18> = ::core::default::Default::default();
-        table_writer.write_entry::<::planus::Offset<str>>(0);if prepared_before.is_some() {table_writer.write_entry::<::planus::Offset<self::OptionalU64>>(1);}if prepared_after.is_some() {table_writer.write_entry::<::planus::Offset<self::OptionalU64>>(3);}if prepared_limit.is_some() {table_writer.write_entry::<u16>(2);}if prepared_supports_file_attachments.is_some() {table_writer.write_entry::<bool>(4);}if prepared_supports_attachment_spans.is_some() {table_writer.write_entry::<bool>(5);}if prepared_supports_events.is_some() {table_writer.write_entry::<bool>(6);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<20> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);if prepared_before.is_some() {table_writer.write_entry::<::planus::Offset<self::OptionalU64>>(1);}if prepared_after.is_some() {table_writer.write_entry::<::planus::Offset<self::OptionalU64>>(3);}if prepared_limit.is_some() {table_writer.write_entry::<u16>(2);}if prepared_supports_file_attachments.is_some() {table_writer.write_entry::<bool>(4);}if prepared_supports_attachment_spans.is_some() {table_writer.write_entry::<bool>(5);}if prepared_supports_events.is_some() {table_writer.write_entry::<bool>(6);}if prepared_supports_questions.is_some() {table_writer.write_entry::<bool>(7);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_channel_id);if let ::core::option::Option::Some(prepared_before) = prepared_before {object_writer.write::<_, _, 4>(&prepared_before);}if let ::core::option::Option::Some(prepared_after) = prepared_after {object_writer.write::<_, _, 4>(&prepared_after);}if let ::core::option::Option::Some(prepared_limit) = prepared_limit {object_writer.write::<_, _, 2>(&prepared_limit);}if let ::core::option::Option::Some(prepared_supports_file_attachments) = prepared_supports_file_attachments {object_writer.write::<_, _, 1>(&prepared_supports_file_attachments);}if let ::core::option::Option::Some(prepared_supports_attachment_spans) = prepared_supports_attachment_spans {object_writer.write::<_, _, 1>(&prepared_supports_attachment_spans);}if let ::core::option::Option::Some(prepared_supports_events) = prepared_supports_events {object_writer.write::<_, _, 1>(&prepared_supports_events);}
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_channel_id);if let ::core::option::Option::Some(prepared_before) = prepared_before {object_writer.write::<_, _, 4>(&prepared_before);}if let ::core::option::Option::Some(prepared_after) = prepared_after {object_writer.write::<_, _, 4>(&prepared_after);}if let ::core::option::Option::Some(prepared_limit) = prepared_limit {object_writer.write::<_, _, 2>(&prepared_limit);}if let ::core::option::Option::Some(prepared_supports_file_attachments) = prepared_supports_file_attachments {object_writer.write::<_, _, 1>(&prepared_supports_file_attachments);}if let ::core::option::Option::Some(prepared_supports_attachment_spans) = prepared_supports_attachment_spans {object_writer.write::<_, _, 1>(&prepared_supports_attachment_spans);}if let ::core::option::Option::Some(prepared_supports_events) = prepared_supports_events {object_writer.write::<_, _, 1>(&prepared_supports_events);}if let ::core::option::Option::Some(prepared_supports_questions) = prepared_supports_questions {object_writer.write::<_, _, 1>(&prepared_supports_questions);}
                 
             });
         }builder.current_offset()
@@ -47669,6 +50000,10 @@ impl ::planus::WriteAsOffset<ChannelRequestHistory> for ChannelRequestHistory {
         
             
             self.supports_events,
+            
+        
+            
+            self.supports_questions,
             
         
         )
@@ -48228,6 +50563,134 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+> ChannelRequestHistoryBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+    )
+>
+{
+    /// Setter for the [`supports_questions` field](ChannelRequestHistory#structfield.supports_questions).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_questions<T7>(self, value: T7) -> ChannelRequestHistoryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+    )>
+    where T7: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+        ) = self.0;ChannelRequestHistoryBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`supports_questions` field](ChannelRequestHistory#structfield.supports_questions) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_questions_as_default(self) -> ChannelRequestHistoryBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+            T6,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.supports_questions(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
 
 
 impl<
@@ -48246,6 +50709,8 @@ impl<
     
         T6,
     
+        T7,
+    
 > ChannelRequestHistoryBuilder<(
     
         T0,
@@ -48261,6 +50726,8 @@ impl<
         T5,
     
         T6,
+    
+        T7,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelRequestHistory].
@@ -48288,6 +50755,8 @@ impl<
     
         T6: ::planus::WriteAsDefault<bool, bool>,
     
+        T7: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelRequestHistory>> for ChannelRequestHistoryBuilder<(
     
         T0,
@@ -48303,6 +50772,8 @@ impl<
         T5,
     
         T6,
+    
+        T7,
     
 )> {
     type Prepared = ::planus::Offset<ChannelRequestHistory>;
@@ -48329,6 +50800,8 @@ impl<
     
         T6: ::planus::WriteAsDefault<bool, bool>,
     
+        T7: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelRequestHistory>> for ChannelRequestHistoryBuilder<(
     
         T0,
@@ -48344,6 +50817,8 @@ impl<
         T5,
     
         T6,
+    
+        T7,
     
 )> {
     type Prepared = ::planus::Offset<ChannelRequestHistory>;
@@ -48370,6 +50845,8 @@ impl<
     
         T6: ::planus::WriteAsDefault<bool, bool>,
     
+        T7: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOffset<ChannelRequestHistory> for ChannelRequestHistoryBuilder<(
     
         T0,
@@ -48385,6 +50862,8 @@ impl<
         T5,
     
         T6,
+    
+        T7,
     
 )> {
     #[inline]
@@ -48406,6 +50885,8 @@ impl<
             
                 v6,
             
+                v7,
+            
         ) = &self.0;ChannelRequestHistory::create(
             builder,
             
@@ -48422,6 +50903,8 @@ impl<
                 v5,
             
                 v6,
+            
+                v7,
             
         )
     }
@@ -48527,6 +51010,19 @@ impl<'a> ChannelRequestHistoryRef<'a> {
             
         }
     
+        /// Getter for the [`supports_questions` field](ChannelRequestHistory#structfield.supports_questions).
+        #[inline]
+        pub fn supports_questions(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(7, "ChannelRequestHistory", "supports_questions")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelRequestHistoryRef<'a> {
@@ -48536,7 +51032,7 @@ impl<'a> ::core::fmt::Debug for ChannelRequestHistoryRef<'a> {
                 f.field("before", &field_before);
             }f.field("limit", &self.limit());if let ::core::option::Option::Some(field_after) = self.after().transpose() {
                 f.field("after", &field_after);
-            }f.field("supports_file_attachments", &self.supports_file_attachments());f.field("supports_attachment_spans", &self.supports_attachment_spans());f.field("supports_events", &self.supports_events());
+            }f.field("supports_file_attachments", &self.supports_file_attachments());f.field("supports_attachment_spans", &self.supports_attachment_spans());f.field("supports_events", &self.supports_events());f.field("supports_questions", &self.supports_questions());
         f.finish()
     }
 }
@@ -48561,7 +51057,7 @@ impl<'a> ::core::convert::TryFrom<ChannelRequestHistoryRef<'a>> for ChannelReque
                                 } else {
                                     ::core::option::Option::None
                                 }
-                            ,supports_file_attachments: ::core::convert::TryInto::try_into(value.supports_file_attachments()?)?,supports_attachment_spans: ::core::convert::TryInto::try_into(value.supports_attachment_spans()?)?,supports_events: ::core::convert::TryInto::try_into(value.supports_events()?)?,
+                            ,supports_file_attachments: ::core::convert::TryInto::try_into(value.supports_file_attachments()?)?,supports_attachment_spans: ::core::convert::TryInto::try_into(value.supports_attachment_spans()?)?,supports_events: ::core::convert::TryInto::try_into(value.supports_events()?)?,supports_questions: ::core::convert::TryInto::try_into(value.supports_questions()?)?,
         })
     }
 }
@@ -48631,7 +51127,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestHistoryRef<'a> {
 /// The table `ChannelRequestRead` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:449`
+/// * Table `ChannelRequestRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:470`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -48647,7 +51143,9 @@ pub struct ChannelRequestRead{
         /// The field `supports_attachment_spans` in the table `ChannelRequestRead`
         pub supports_attachment_spans: bool,
         /// The field `supports_events` in the table `ChannelRequestRead`
-        pub supports_events: bool,}
+        pub supports_events: bool,
+        /// The field `supports_questions` in the table `ChannelRequestRead`
+        pub supports_questions: bool,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -48659,6 +51157,7 @@ impl ::core::default::Default for ChannelRequestRead {
         supports_file_attachments: false,
         supports_attachment_spans: false,
         supports_events: false,
+        supports_questions: false,
         
         }
     }
@@ -48680,14 +51179,15 @@ impl ChannelRequestRead {
         field_supports_file_attachments: impl ::planus::WriteAsDefault<bool, bool>,
         field_supports_attachment_spans: impl ::planus::WriteAsDefault<bool, bool>,
         field_supports_events: impl ::planus::WriteAsDefault<bool, bool>,
+        field_supports_questions: impl ::planus::WriteAsDefault<bool, bool>,
         
-    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_message_id = field_message_id.prepare(builder);let prepared_supports_file_attachments = field_supports_file_attachments.prepare(builder, &false);let prepared_supports_attachment_spans = field_supports_attachment_spans.prepare(builder, &false);let prepared_supports_events = field_supports_events.prepare(builder, &false);
+    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_message_id = field_message_id.prepare(builder);let prepared_supports_file_attachments = field_supports_file_attachments.prepare(builder, &false);let prepared_supports_attachment_spans = field_supports_attachment_spans.prepare(builder, &false);let prepared_supports_events = field_supports_events.prepare(builder, &false);let prepared_supports_questions = field_supports_questions.prepare(builder, &false);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<14> = ::core::default::Default::default();
-        table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);if prepared_supports_file_attachments.is_some() {table_writer.write_entry::<bool>(2);}if prepared_supports_attachment_spans.is_some() {table_writer.write_entry::<bool>(3);}if prepared_supports_events.is_some() {table_writer.write_entry::<bool>(4);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<16> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);if prepared_supports_file_attachments.is_some() {table_writer.write_entry::<bool>(2);}if prepared_supports_attachment_spans.is_some() {table_writer.write_entry::<bool>(3);}if prepared_supports_events.is_some() {table_writer.write_entry::<bool>(4);}if prepared_supports_questions.is_some() {table_writer.write_entry::<bool>(5);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_channel_id);object_writer.write::<_, _, 4>(&prepared_message_id);if let ::core::option::Option::Some(prepared_supports_file_attachments) = prepared_supports_file_attachments {object_writer.write::<_, _, 1>(&prepared_supports_file_attachments);}if let ::core::option::Option::Some(prepared_supports_attachment_spans) = prepared_supports_attachment_spans {object_writer.write::<_, _, 1>(&prepared_supports_attachment_spans);}if let ::core::option::Option::Some(prepared_supports_events) = prepared_supports_events {object_writer.write::<_, _, 1>(&prepared_supports_events);}
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_channel_id);object_writer.write::<_, _, 4>(&prepared_message_id);if let ::core::option::Option::Some(prepared_supports_file_attachments) = prepared_supports_file_attachments {object_writer.write::<_, _, 1>(&prepared_supports_file_attachments);}if let ::core::option::Option::Some(prepared_supports_attachment_spans) = prepared_supports_attachment_spans {object_writer.write::<_, _, 1>(&prepared_supports_attachment_spans);}if let ::core::option::Option::Some(prepared_supports_events) = prepared_supports_events {object_writer.write::<_, _, 1>(&prepared_supports_events);}if let ::core::option::Option::Some(prepared_supports_questions) = prepared_supports_questions {object_writer.write::<_, _, 1>(&prepared_supports_questions);}
                 
             });
         }builder.current_offset()
@@ -48736,6 +51236,10 @@ impl ::planus::WriteAsOffset<ChannelRequestRead> for ChannelRequestRead {
         
             
             self.supports_events,
+            
+        
+            
+            self.supports_questions,
             
         
         )
@@ -49062,6 +51566,110 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+> ChannelRequestReadBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )
+>
+{
+    /// Setter for the [`supports_questions` field](ChannelRequestRead#structfield.supports_questions).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_questions<T5>(self, value: T5) -> ChannelRequestReadBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+    )>
+    where T5: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+        ) = self.0;ChannelRequestReadBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`supports_questions` field](ChannelRequestRead#structfield.supports_questions) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_questions_as_default(self) -> ChannelRequestReadBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.supports_questions(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
 
 
 impl<
@@ -49076,6 +51684,8 @@ impl<
     
         T4,
     
+        T5,
+    
 > ChannelRequestReadBuilder<(
     
         T0,
@@ -49087,6 +51697,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelRequestRead].
@@ -49110,6 +51722,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelRequestRead>> for ChannelRequestReadBuilder<(
     
         T0,
@@ -49121,6 +51735,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     type Prepared = ::planus::Offset<ChannelRequestRead>;
@@ -49143,6 +51759,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelRequestRead>> for ChannelRequestReadBuilder<(
     
         T0,
@@ -49154,6 +51772,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     type Prepared = ::planus::Offset<ChannelRequestRead>;
@@ -49176,6 +51796,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOffset<ChannelRequestRead> for ChannelRequestReadBuilder<(
     
         T0,
@@ -49187,6 +51809,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     #[inline]
@@ -49204,6 +51828,8 @@ impl<
             
                 v4,
             
+                v5,
+            
         ) = &self.0;ChannelRequestRead::create(
             builder,
             
@@ -49216,6 +51842,8 @@ impl<
                 v3,
             
                 v4,
+            
+                v5,
             
         )
     }
@@ -49295,12 +51923,25 @@ impl<'a> ChannelRequestReadRef<'a> {
             
         }
     
+        /// Getter for the [`supports_questions` field](ChannelRequestRead#structfield.supports_questions).
+        #[inline]
+        pub fn supports_questions(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(5, "ChannelRequestRead", "supports_questions")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelRequestReadRef<'a> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut f = f.debug_struct("ChannelRequestReadRef");
-        f.field("channel_id", &self.channel_id());f.field("message_id", &self.message_id());f.field("supports_file_attachments", &self.supports_file_attachments());f.field("supports_attachment_spans", &self.supports_attachment_spans());f.field("supports_events", &self.supports_events());
+        f.field("channel_id", &self.channel_id());f.field("message_id", &self.message_id());f.field("supports_file_attachments", &self.supports_file_attachments());f.field("supports_attachment_spans", &self.supports_attachment_spans());f.field("supports_events", &self.supports_events());f.field("supports_questions", &self.supports_questions());
         f.finish()
     }
 }
@@ -49313,7 +51954,7 @@ impl<'a> ::core::convert::TryFrom<ChannelRequestReadRef<'a>> for ChannelRequestR
     fn try_from(value: ChannelRequestReadRef<'a>) -> ::planus::Result<Self> {
 
         ::core::result::Result::Ok(Self {
-            channel_id: ::core::convert::Into::into(value.channel_id()?),message_id: ::core::convert::Into::into(value.message_id()?),supports_file_attachments: ::core::convert::TryInto::try_into(value.supports_file_attachments()?)?,supports_attachment_spans: ::core::convert::TryInto::try_into(value.supports_attachment_spans()?)?,supports_events: ::core::convert::TryInto::try_into(value.supports_events()?)?,
+            channel_id: ::core::convert::Into::into(value.channel_id()?),message_id: ::core::convert::Into::into(value.message_id()?),supports_file_attachments: ::core::convert::TryInto::try_into(value.supports_file_attachments()?)?,supports_attachment_spans: ::core::convert::TryInto::try_into(value.supports_attachment_spans()?)?,supports_events: ::core::convert::TryInto::try_into(value.supports_events()?)?,supports_questions: ::core::convert::TryInto::try_into(value.supports_questions()?)?,
         })
     }
 }
@@ -49383,7 +52024,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestReadRef<'a> {
 /// The table `ChannelRequestMarkRead` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestMarkRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:456`
+/// * Table `ChannelRequestMarkRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:478`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -49785,7 +52426,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestMarkReadRef<'a> {
 /// The table `ChannelRequestSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:457`
+/// * Table `ChannelRequestSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:479`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -49799,7 +52440,9 @@ pub struct ChannelRequestSubscribe{
         /// The field `limit` in the table `ChannelRequestSubscribe`
         pub limit: u16,
         /// The field `wait_ms` in the table `ChannelRequestSubscribe`
-        pub wait_ms: u32,}
+        pub wait_ms: u32,
+        /// The field `supports_questions` in the table `ChannelRequestSubscribe`
+        pub supports_questions: bool,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -49810,6 +52453,7 @@ impl ::core::default::Default for ChannelRequestSubscribe {
         after: ::core::default::Default::default(),
         limit: 0,
         wait_ms: 0,
+        supports_questions: false,
         
         }
     }
@@ -49830,14 +52474,15 @@ impl ChannelRequestSubscribe {
         field_after: impl ::planus::WriteAsOptional<::planus::Offset<self::ChannelCursor>>,
         field_limit: impl ::planus::WriteAsDefault<u16, u16>,
         field_wait_ms: impl ::planus::WriteAsDefault<u32, u32>,
+        field_supports_questions: impl ::planus::WriteAsDefault<bool, bool>,
         
-    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_after = field_after.prepare(builder);let prepared_limit = field_limit.prepare(builder, &0);let prepared_wait_ms = field_wait_ms.prepare(builder, &0);
+    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_after = field_after.prepare(builder);let prepared_limit = field_limit.prepare(builder, &0);let prepared_wait_ms = field_wait_ms.prepare(builder, &0);let prepared_supports_questions = field_supports_questions.prepare(builder, &false);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<12> = ::core::default::Default::default();
-        table_writer.write_entry::<::planus::Offset<str>>(0);if prepared_after.is_some() {table_writer.write_entry::<::planus::Offset<self::ChannelCursor>>(1);}if prepared_wait_ms.is_some() {table_writer.write_entry::<u32>(3);}if prepared_limit.is_some() {table_writer.write_entry::<u16>(2);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<14> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);if prepared_after.is_some() {table_writer.write_entry::<::planus::Offset<self::ChannelCursor>>(1);}if prepared_wait_ms.is_some() {table_writer.write_entry::<u32>(3);}if prepared_limit.is_some() {table_writer.write_entry::<u16>(2);}if prepared_supports_questions.is_some() {table_writer.write_entry::<bool>(4);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_channel_id);if let ::core::option::Option::Some(prepared_after) = prepared_after {object_writer.write::<_, _, 4>(&prepared_after);}if let ::core::option::Option::Some(prepared_wait_ms) = prepared_wait_ms {object_writer.write::<_, _, 4>(&prepared_wait_ms);}if let ::core::option::Option::Some(prepared_limit) = prepared_limit {object_writer.write::<_, _, 2>(&prepared_limit);}
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_channel_id);if let ::core::option::Option::Some(prepared_after) = prepared_after {object_writer.write::<_, _, 4>(&prepared_after);}if let ::core::option::Option::Some(prepared_wait_ms) = prepared_wait_ms {object_writer.write::<_, _, 4>(&prepared_wait_ms);}if let ::core::option::Option::Some(prepared_limit) = prepared_limit {object_writer.write::<_, _, 2>(&prepared_limit);}if let ::core::option::Option::Some(prepared_supports_questions) = prepared_supports_questions {object_writer.write::<_, _, 1>(&prepared_supports_questions);}
                 
             });
         }builder.current_offset()
@@ -49882,6 +52527,10 @@ impl ::planus::WriteAsOffset<ChannelRequestSubscribe> for ChannelRequestSubscrib
         
             
             self.wait_ms,
+            
+        
+            
+            self.supports_questions,
             
         
         )
@@ -50129,6 +52778,98 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> ChannelRequestSubscribeBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )
+>
+{
+    /// Setter for the [`supports_questions` field](ChannelRequestSubscribe#structfield.supports_questions).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_questions<T4>(self, value: T4) -> ChannelRequestSubscribeBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )>
+    where T4: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = self.0;ChannelRequestSubscribeBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`supports_questions` field](ChannelRequestSubscribe#structfield.supports_questions) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_questions_as_default(self) -> ChannelRequestSubscribeBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.supports_questions(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
 
 
 impl<
@@ -50141,6 +52882,8 @@ impl<
     
         T3,
     
+        T4,
+    
 > ChannelRequestSubscribeBuilder<(
     
         T0,
@@ -50150,6 +52893,8 @@ impl<
         T2,
     
         T3,
+    
+        T4,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelRequestSubscribe].
@@ -50171,6 +52916,8 @@ impl<
     
         T3: ::planus::WriteAsDefault<u32, u32>,
     
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelRequestSubscribe>> for ChannelRequestSubscribeBuilder<(
     
         T0,
@@ -50180,6 +52927,8 @@ impl<
         T2,
     
         T3,
+    
+        T4,
     
 )> {
     type Prepared = ::planus::Offset<ChannelRequestSubscribe>;
@@ -50200,6 +52949,8 @@ impl<
     
         T3: ::planus::WriteAsDefault<u32, u32>,
     
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelRequestSubscribe>> for ChannelRequestSubscribeBuilder<(
     
         T0,
@@ -50209,6 +52960,8 @@ impl<
         T2,
     
         T3,
+    
+        T4,
     
 )> {
     type Prepared = ::planus::Offset<ChannelRequestSubscribe>;
@@ -50229,6 +52982,8 @@ impl<
     
         T3: ::planus::WriteAsDefault<u32, u32>,
     
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOffset<ChannelRequestSubscribe> for ChannelRequestSubscribeBuilder<(
     
         T0,
@@ -50238,6 +52993,8 @@ impl<
         T2,
     
         T3,
+    
+        T4,
     
 )> {
     #[inline]
@@ -50253,6 +53010,8 @@ impl<
             
                 v3,
             
+                v4,
+            
         ) = &self.0;ChannelRequestSubscribe::create(
             builder,
             
@@ -50263,6 +53022,8 @@ impl<
                 v2,
             
                 v3,
+            
+                v4,
             
         )
     }
@@ -50329,6 +53090,19 @@ impl<'a> ChannelRequestSubscribeRef<'a> {
             
         }
     
+        /// Getter for the [`supports_questions` field](ChannelRequestSubscribe#structfield.supports_questions).
+        #[inline]
+        pub fn supports_questions(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(4, "ChannelRequestSubscribe", "supports_questions")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelRequestSubscribeRef<'a> {
@@ -50336,7 +53110,7 @@ impl<'a> ::core::fmt::Debug for ChannelRequestSubscribeRef<'a> {
         let mut f = f.debug_struct("ChannelRequestSubscribeRef");
         f.field("channel_id", &self.channel_id());if let ::core::option::Option::Some(field_after) = self.after().transpose() {
                 f.field("after", &field_after);
-            }f.field("limit", &self.limit());f.field("wait_ms", &self.wait_ms());
+            }f.field("limit", &self.limit());f.field("wait_ms", &self.wait_ms());f.field("supports_questions", &self.supports_questions());
         f.finish()
     }
 }
@@ -50355,7 +53129,7 @@ impl<'a> ::core::convert::TryFrom<ChannelRequestSubscribeRef<'a>> for ChannelReq
                                 } else {
                                     ::core::option::Option::None
                                 }
-                            ,limit: ::core::convert::TryInto::try_into(value.limit()?)?,wait_ms: ::core::convert::TryInto::try_into(value.wait_ms()?)?,
+                            ,limit: ::core::convert::TryInto::try_into(value.limit()?)?,wait_ms: ::core::convert::TryInto::try_into(value.wait_ms()?)?,supports_questions: ::core::convert::TryInto::try_into(value.supports_questions()?)?,
         })
     }
 }
@@ -50425,7 +53199,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestSubscribeRef<'a> {
 /// The table `ChannelRequestUploadAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestUploadAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:463`
+/// * Table `ChannelRequestUploadAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:486`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -51044,7 +53818,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestUploadAttachmentRef<'a> {
 /// The table `ChannelRequestGetAttachmentThumbnail` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestGetAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:469`
+/// * Table `ChannelRequestGetAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:492`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -51433,7 +54207,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestGetAttachmentThumbnailRef<'a
 /// The table `ChannelRequestGetAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestGetAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:473`
+/// * Table `ChannelRequestGetAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:496`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -51822,7 +54596,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestGetAttachmentRef<'a> {
 /// The table `ChannelRequestResolveAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestResolveAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:477`
+/// * Table `ChannelRequestResolveAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:500`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -52211,7 +54985,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestResolveAttachmentRef<'a> {
 /// The table `ChannelRequestListArchivedWorkspaces` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestListArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:481`
+/// * Table `ChannelRequestListArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:504`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -52628,7 +55402,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListArchivedWorkspacesRef<'a
 /// The table `ChannelRequestListExplicitMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestListExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:485`
+/// * Table `ChannelRequestListExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:508`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -53143,7 +55917,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListExplicitMembersRef<'a> {
 /// The table `ChannelCatalogCursor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogCursor` in the file `crates/bkpr-protocol/src/wire/native.fbs:490`
+/// * Table `ChannelCatalogCursor` in the file `crates/bkpr-protocol/src/wire/native.fbs:513`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -53545,7 +56319,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogCursorRef<'a> {
 /// The table `ChannelCatalogPage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogPage` in the file `crates/bkpr-protocol/src/wire/native.fbs:491`
+/// * Table `ChannelCatalogPage` in the file `crates/bkpr-protocol/src/wire/native.fbs:514`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -54028,7 +56802,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogPageRef<'a> {
 /// The table `ChannelRequestCatalogSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:496`
+/// * Table `ChannelRequestCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:519`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -54449,7 +57223,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestCatalogSnapshotRef<'a> {
 /// The table `ChannelRequestCatalogSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestCatalogSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:497`
+/// * Table `ChannelRequestCatalogSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:520`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -54960,7 +57734,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestCatalogSubscribeRef<'a> {
 /// The table `ChannelMentionBinding` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMentionBinding` in the file `crates/bkpr-protocol/src/wire/native.fbs:502`
+/// * Table `ChannelMentionBinding` in the file `crates/bkpr-protocol/src/wire/native.fbs:525`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -55458,7 +58232,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMentionBindingRef<'a> {
 /// The table `ChannelRequestUserRoster` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:507`
+/// * Table `ChannelRequestUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:530`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -56098,7 +58872,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestUserRosterRef<'a> {
 /// The table `ChannelRequestPostUser` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestPostUser` in the file `crates/bkpr-protocol/src/wire/native.fbs:513`
+/// * Table `ChannelRequestPostUser` in the file `crates/bkpr-protocol/src/wire/native.fbs:536`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -56581,7 +59355,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestPostUserRef<'a> {
 /// The table `ChannelRequestInviteUser` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestInviteUser` in the file `crates/bkpr-protocol/src/wire/native.fbs:518`
+/// * Table `ChannelRequestInviteUser` in the file `crates/bkpr-protocol/src/wire/native.fbs:541`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -56970,7 +59744,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestInviteUserRef<'a> {
 /// The table `ChannelRequestPostUserWithCoordinator` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestPostUserWithCoordinator` in the file `crates/bkpr-protocol/src/wire/native.fbs:522`
+/// * Table `ChannelRequestPostUserWithCoordinator` in the file `crates/bkpr-protocol/src/wire/native.fbs:545`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -57557,7 +60331,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestPostUserWithCoordinatorRef<'
 /// The table `AttachmentFileSpec` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentFileSpec` in the file `crates/bkpr-protocol/src/wire/native.fbs:528`
+/// * Table `AttachmentFileSpec` in the file `crates/bkpr-protocol/src/wire/native.fbs:551`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -58313,7 +61087,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentFileSpecRef<'a> {
 /// The table `ChannelRequestBeginFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestBeginFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:535`
+/// * Table `ChannelRequestBeginFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:558`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -58796,7 +61570,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestBeginFileRef<'a> {
 /// The table `ChannelRequestFileStatus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestFileStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:540`
+/// * Table `ChannelRequestFileStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:563`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -59185,7 +61959,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestFileStatusRef<'a> {
 /// The table `ChannelRequestReadFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestReadFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:544`
+/// * Table `ChannelRequestReadFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:567`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -59571,10 +62345,1663 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestReadFileRef<'a> {
 }
 
     
+/// The table `QuestionActionAnswer` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionActionAnswer` in the file `crates/bkpr-protocol/src/wire/native.fbs:571`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionActionAnswer{
+    
+        /// The field `answers` in the table `QuestionActionAnswer`
+        pub answers: ::planus::alloc::vec::Vec<self::QuestionAnswer>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionActionAnswer {
+    fn default() -> Self {
+        Self {
+        answers: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl QuestionActionAnswer {
+    /// Creates a [QuestionActionAnswerBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionActionAnswerBuilder<()> {
+        QuestionActionAnswerBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_answers: impl ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_answers = field_answers.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>(0);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_answers);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionActionAnswer>> for QuestionActionAnswer {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionAnswer> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionActionAnswer>> for QuestionActionAnswer {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionActionAnswer>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionActionAnswer> for QuestionActionAnswer {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionAnswer> {
+        QuestionActionAnswer::create(
+            builder,
+        
+            
+            &self.answers,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionActionAnswer] type.
+///
+/// Can be created using the [QuestionActionAnswer::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionActionAnswerBuilder<State>(State);
+
+impl<
+    
+> QuestionActionAnswerBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`answers` field](QuestionActionAnswer#structfield.answers).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn answers<T0>(self, value: T0) -> QuestionActionAnswerBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>
+    {
+        QuestionActionAnswerBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> QuestionActionAnswerBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionActionAnswer].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionAnswer>
+        where Self: ::planus::WriteAsOffset<QuestionActionAnswer>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionActionAnswer>> for QuestionActionAnswerBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionActionAnswer>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionAnswer> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionActionAnswer>> for QuestionActionAnswerBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionActionAnswer>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionActionAnswer>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAsOffset<QuestionActionAnswer> for QuestionActionAnswerBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionAnswer> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;QuestionActionAnswer::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionActionAnswer].
+#[derive(Copy, Clone)]
+pub struct QuestionActionAnswerRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionActionAnswerRef<'a> {
+    
+        /// Getter for the [`answers` field](QuestionActionAnswer#structfield.answers).
+        #[inline]
+        pub fn answers(&self) -> ::planus::Result<::planus::Vector<'a, ::planus::Result<self::QuestionAnswerRef<'a>>>> {
+            
+            
+              
+              self.0.access_required(0, "QuestionActionAnswer", "answers")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionActionAnswerRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionActionAnswerRef");
+        f.field("answers", &self.answers());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionActionAnswerRef<'a>> for QuestionActionAnswer {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionActionAnswerRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            answers: value.answers()?.to_vec_result()?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionActionAnswerRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionActionAnswerRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionActionAnswerRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionActionAnswer>> for QuestionActionAnswer {
+    type Value = ::planus::Offset<QuestionActionAnswer>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionActionAnswer>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionActionAnswerRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionActionAnswerRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `QuestionActionDismiss` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionActionDismiss` in the file `crates/bkpr-protocol/src/wire/native.fbs:572`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionActionDismiss{
+    }
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionActionDismiss {
+    fn default() -> Self {
+        Self {
+        
+        }
+    }
+}
+
+
+impl QuestionActionDismiss {
+    /// Creates a [QuestionActionDismissBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionActionDismissBuilder<()> {
+        QuestionActionDismissBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        
+    ) -> ::planus::Offset<Self> {
+
+        let table_writer: ::planus::table_writer::TableWriter::<4> = ::core::default::Default::default();
+        unsafe {
+            table_writer.finish(builder, |_table_writer| {});
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionActionDismiss>> for QuestionActionDismiss {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionDismiss> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionActionDismiss>> for QuestionActionDismiss {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionActionDismiss>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionActionDismiss> for QuestionActionDismiss {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionDismiss> {
+        QuestionActionDismiss::create(
+            builder,
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionActionDismiss] type.
+///
+/// Can be created using the [QuestionActionDismiss::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionActionDismissBuilder<State>(State);
+
+
+
+impl<
+    
+> QuestionActionDismissBuilder<(
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionActionDismiss].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionDismiss>
+        where Self: ::planus::WriteAsOffset<QuestionActionDismiss>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAs<::planus::Offset<QuestionActionDismiss>> for QuestionActionDismissBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionActionDismiss>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionDismiss> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionActionDismiss>> for QuestionActionDismissBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionActionDismiss>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionActionDismiss>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOffset<QuestionActionDismiss> for QuestionActionDismissBuilder<(
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionDismiss> {
+        QuestionActionDismiss::create(
+            builder,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionActionDismiss].
+#[derive(Copy, Clone)]
+pub struct QuestionActionDismissRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionActionDismissRef<'a> {
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionActionDismissRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionActionDismissRef");
+        
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionActionDismissRef<'a>> for QuestionActionDismiss {
+    type Error = ::planus::Error;
+
+
+    fn try_from(_value: QuestionActionDismissRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionActionDismissRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionActionDismissRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionActionDismissRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionActionDismiss>> for QuestionActionDismiss {
+    type Value = ::planus::Offset<QuestionActionDismiss>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionActionDismiss>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionActionDismissRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionActionDismissRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `QuestionActionWithdraw` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionActionWithdraw` in the file `crates/bkpr-protocol/src/wire/native.fbs:573`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionActionWithdraw{
+    
+        /// The field `reason` in the table `QuestionActionWithdraw`
+        pub reason: ::core::option::Option<::planus::alloc::string::String>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionActionWithdraw {
+    fn default() -> Self {
+        Self {
+        reason: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl QuestionActionWithdraw {
+    /// Creates a [QuestionActionWithdrawBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionActionWithdrawBuilder<()> {
+        QuestionActionWithdrawBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_reason: impl ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_reason = field_reason.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        if prepared_reason.is_some() {table_writer.write_entry::<::planus::Offset<str>>(0);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_reason) = prepared_reason {object_writer.write::<_, _, 4>(&prepared_reason);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionActionWithdraw>> for QuestionActionWithdraw {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionWithdraw> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionActionWithdraw>> for QuestionActionWithdraw {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionActionWithdraw>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionActionWithdraw> for QuestionActionWithdraw {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionWithdraw> {
+        QuestionActionWithdraw::create(
+            builder,
+        
+            
+            &self.reason,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionActionWithdraw] type.
+///
+/// Can be created using the [QuestionActionWithdraw::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionActionWithdrawBuilder<State>(State);
+
+impl<
+    
+> QuestionActionWithdrawBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`reason` field](QuestionActionWithdraw#structfield.reason).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn reason<T0>(self, value: T0) -> QuestionActionWithdrawBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>
+    {
+        QuestionActionWithdrawBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`reason` field](QuestionActionWithdraw#structfield.reason) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn reason_as_null(self) -> QuestionActionWithdrawBuilder<(
+        
+        (),
+    )>
+    {
+        self.reason(())
+    }
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> QuestionActionWithdrawBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionActionWithdraw].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionWithdraw>
+        where Self: ::planus::WriteAsOffset<QuestionActionWithdraw>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionActionWithdraw>> for QuestionActionWithdrawBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionActionWithdraw>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionWithdraw> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionActionWithdraw>> for QuestionActionWithdrawBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionActionWithdraw>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionActionWithdraw>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOffset<QuestionActionWithdraw> for QuestionActionWithdrawBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionActionWithdraw> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;QuestionActionWithdraw::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionActionWithdraw].
+#[derive(Copy, Clone)]
+pub struct QuestionActionWithdrawRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionActionWithdrawRef<'a> {
+    
+        /// Getter for the [`reason` field](QuestionActionWithdraw#structfield.reason).
+        #[inline]
+        pub fn reason(&self) -> ::planus::Result<::core::option::Option<&'a ::core::primitive::str>> {
+            
+            
+              
+              self.0.access(0, "QuestionActionWithdraw", "reason")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionActionWithdrawRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionActionWithdrawRef");
+        if let ::core::option::Option::Some(field_reason) = self.reason().transpose() {
+                f.field("reason", &field_reason);
+            }
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionActionWithdrawRef<'a>> for QuestionActionWithdraw {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionActionWithdrawRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            reason: 
+                                value.reason()?.map(::core::convert::Into::into)
+                            ,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionActionWithdrawRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionActionWithdrawRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionActionWithdrawRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionActionWithdraw>> for QuestionActionWithdraw {
+    type Value = ::planus::Offset<QuestionActionWithdraw>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionActionWithdraw>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionActionWithdrawRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionActionWithdrawRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The union `QuestionAction` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Union `QuestionAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:574`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize)]
+pub enum QuestionAction{
+    
+        /// The variant of type `QuestionActionAnswer` in the union `QuestionAction`
+        QuestionActionAnswer(::planus::alloc::boxed::Box<self::QuestionActionAnswer>),
+    
+        /// The variant of type `QuestionActionDismiss` in the union `QuestionAction`
+        QuestionActionDismiss(::planus::alloc::boxed::Box<self::QuestionActionDismiss>),
+    
+        /// The variant of type `QuestionActionWithdraw` in the union `QuestionAction`
+        QuestionActionWithdraw(::planus::alloc::boxed::Box<self::QuestionActionWithdraw>),
+    
+}
+
+
+impl QuestionAction {
+    /// Creates a [QuestionActionBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionActionBuilder<::planus::Uninitialized> {
+        QuestionActionBuilder(::planus::Uninitialized)
+    }
+
+    #[inline]
+    pub fn create_question_action_answer(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::QuestionActionAnswer>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(1, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_question_action_dismiss(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::QuestionActionDismiss>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(2, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_question_action_withdraw(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::QuestionActionWithdraw>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(3, value.prepare(builder).downcast())
+    }
+
+    
+}
+
+
+
+impl ::planus::WriteAsUnion<QuestionAction> for QuestionAction {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Self> {
+        match self {
+            Self::QuestionActionAnswer(value) => Self::create_question_action_answer(builder, value),
+            Self::QuestionActionDismiss(value) => Self::create_question_action_dismiss(builder, value),
+            Self::QuestionActionWithdraw(value) => Self::create_question_action_withdraw(builder, value),
+            
+        }
+    }
+}
+
+
+impl ::planus::WriteAsOptionalUnion<QuestionAction> for QuestionAction {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Self>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionAction] type.
+///
+/// Can be created using the [QuestionAction::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionActionBuilder<T>(T);
+
+impl QuestionActionBuilder<::planus::Uninitialized> {
+    /// Creates an instance of the [`QuestionActionAnswer` variant](QuestionAction#variant.QuestionActionAnswer).
+    #[inline]
+    pub fn question_action_answer<T>(
+        self,
+        value: T,
+    ) -> QuestionActionBuilder<::planus::Initialized<1, T>>
+        where T: ::planus::WriteAsOffset<self::QuestionActionAnswer> {
+        QuestionActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`QuestionActionDismiss` variant](QuestionAction#variant.QuestionActionDismiss).
+    #[inline]
+    pub fn question_action_dismiss<T>(
+        self,
+        value: T,
+    ) -> QuestionActionBuilder<::planus::Initialized<2, T>>
+        where T: ::planus::WriteAsOffset<self::QuestionActionDismiss> {
+        QuestionActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`QuestionActionWithdraw` variant](QuestionAction#variant.QuestionActionWithdraw).
+    #[inline]
+    pub fn question_action_withdraw<T>(
+        self,
+        value: T,
+    ) -> QuestionActionBuilder<::planus::Initialized<3, T>>
+        where T: ::planus::WriteAsOffset<self::QuestionActionWithdraw> {
+        QuestionActionBuilder(::planus::Initialized(value))
+    }
+
+    
+}
+
+impl<const N: u8, T> QuestionActionBuilder<::planus::Initialized<N, T>> {
+    /// Finish writing the builder to get an [UnionOffset](::planus::UnionOffset) to a serialized [QuestionAction].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionAction>
+        where Self: ::planus::WriteAsUnion<QuestionAction>
+    {
+        ::planus::WriteAsUnion::prepare(&self, builder)
+    }
+}
+
+impl<T> ::planus::WriteAsUnion<QuestionAction> for QuestionActionBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionActionAnswer>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionAction> {
+        ::planus::UnionOffset::new(1, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<QuestionAction> for QuestionActionBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionActionAnswer>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<QuestionAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<QuestionAction> for QuestionActionBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionActionDismiss>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionAction> {
+        ::planus::UnionOffset::new(2, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<QuestionAction> for QuestionActionBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionActionDismiss>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<QuestionAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<QuestionAction> for QuestionActionBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionActionWithdraw>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionAction> {
+        ::planus::UnionOffset::new(3, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<QuestionAction> for QuestionActionBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionActionWithdraw>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<QuestionAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+
+/// Reference to a deserialized [QuestionAction].
+#[derive(Copy, Clone, Debug)]
+pub enum QuestionActionRef<'a>{
+    QuestionActionAnswer(self::QuestionActionAnswerRef<'a>),
+    QuestionActionDismiss(self::QuestionActionDismissRef<'a>),
+    QuestionActionWithdraw(self::QuestionActionWithdrawRef<'a>),
+    
+}
+
+
+impl<'a> ::core::convert::TryFrom<QuestionActionRef<'a>> for QuestionAction {
+    type Error = ::planus::Error;
+
+    fn try_from(value: QuestionActionRef<'a>) -> ::planus::Result<Self> {
+        ::core::result::Result::Ok(match value {
+            
+                QuestionActionRef::QuestionActionAnswer(value) => Self::QuestionActionAnswer(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                QuestionActionRef::QuestionActionDismiss(value) => Self::QuestionActionDismiss(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                QuestionActionRef::QuestionActionWithdraw(value) => Self::QuestionActionWithdraw(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+        })
+    }
+}
+
+
+
+impl<'a> ::planus::TableReadUnion<'a> for QuestionActionRef<'a> {
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        match tag {
+            1 => ::core::result::Result::Ok(Self::QuestionActionAnswer(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::QuestionActionDismiss(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::QuestionActionWithdraw(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+        }
+    }
+}
+
+
+
+impl<'a> ::planus::VectorReadUnion<'a> for QuestionActionRef<'a> {
+    const VECTOR_NAME: &'static str = "[QuestionActionRef]";
+}
+
+
+    
+/// The table `ChannelRequestResolveQuestion` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `ChannelRequestResolveQuestion` in the file `crates/bkpr-protocol/src/wire/native.fbs:575`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct ChannelRequestResolveQuestion{
+    
+        /// The field `channel_id` in the table `ChannelRequestResolveQuestion`
+        pub channel_id: ::planus::alloc::string::String,
+        /// The field `message_id` in the table `ChannelRequestResolveQuestion`
+        pub message_id: ::planus::alloc::string::String,
+        /// The field `idempotency_key` in the table `ChannelRequestResolveQuestion`
+        pub idempotency_key: ::planus::alloc::string::String,
+        /// The field `action` in the table `ChannelRequestResolveQuestion`
+        pub action: self::QuestionAction,}
+
+
+
+impl ChannelRequestResolveQuestion {
+    /// Creates a [ChannelRequestResolveQuestionBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> ChannelRequestResolveQuestionBuilder<()> {
+        ChannelRequestResolveQuestionBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_channel_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_message_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_idempotency_key: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_action: impl ::planus::WriteAsUnion<self::QuestionAction>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_message_id = field_message_id.prepare(builder);let prepared_idempotency_key = field_idempotency_key.prepare(builder);let prepared_action = field_action.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<14> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<str>>(2);table_writer.write_entry::<::planus::Offset<self::QuestionAction>>(4);table_writer.write_entry::<u8>(3);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_channel_id);object_writer.write::<_, _, 4>(&prepared_message_id);object_writer.write::<_, _, 4>(&prepared_idempotency_key);object_writer.write::<_, _, 4>(&prepared_action.offset());object_writer.write::<_, _, 1>(&prepared_action.tag());
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<ChannelRequestResolveQuestion>> for ChannelRequestResolveQuestion {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelRequestResolveQuestion> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<ChannelRequestResolveQuestion>> for ChannelRequestResolveQuestion {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<ChannelRequestResolveQuestion>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<ChannelRequestResolveQuestion> for ChannelRequestResolveQuestion {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelRequestResolveQuestion> {
+        ChannelRequestResolveQuestion::create(
+            builder,
+        
+            
+            &self.channel_id,
+            
+        
+            
+            &self.message_id,
+            
+        
+            
+            &self.idempotency_key,
+            
+        
+            
+            &self.action,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [ChannelRequestResolveQuestion] type.
+///
+/// Can be created using the [ChannelRequestResolveQuestion::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct ChannelRequestResolveQuestionBuilder<State>(State);
+
+impl<
+    
+> ChannelRequestResolveQuestionBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`channel_id` field](ChannelRequestResolveQuestion#structfield.channel_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn channel_id<T0>(self, value: T0) -> ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        ChannelRequestResolveQuestionBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> ChannelRequestResolveQuestionBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`message_id` field](ChannelRequestResolveQuestion#structfield.message_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn message_id<T1>(self, value: T1) -> ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;ChannelRequestResolveQuestionBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> ChannelRequestResolveQuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`idempotency_key` field](ChannelRequestResolveQuestion#structfield.idempotency_key).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn idempotency_key<T2>(self, value: T2) -> ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;ChannelRequestResolveQuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> ChannelRequestResolveQuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`action` field](ChannelRequestResolveQuestion#structfield.action).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn action<T3>(self, value: T3) -> ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAsUnion<self::QuestionAction>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;ChannelRequestResolveQuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelRequestResolveQuestion].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelRequestResolveQuestion>
+        where Self: ::planus::WriteAsOffset<ChannelRequestResolveQuestion>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T3: ::planus::WriteAsUnion<self::QuestionAction>,
+    
+> ::planus::WriteAs<::planus::Offset<ChannelRequestResolveQuestion>> for ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<ChannelRequestResolveQuestion>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelRequestResolveQuestion> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T3: ::planus::WriteAsUnion<self::QuestionAction>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<ChannelRequestResolveQuestion>> for ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<ChannelRequestResolveQuestion>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<ChannelRequestResolveQuestion>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T3: ::planus::WriteAsUnion<self::QuestionAction>,
+    
+> ::planus::WriteAsOffset<ChannelRequestResolveQuestion> for ChannelRequestResolveQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelRequestResolveQuestion> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = &self.0;ChannelRequestResolveQuestion::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [ChannelRequestResolveQuestion].
+#[derive(Copy, Clone)]
+pub struct ChannelRequestResolveQuestionRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> ChannelRequestResolveQuestionRef<'a> {
+    
+        /// Getter for the [`channel_id` field](ChannelRequestResolveQuestion#structfield.channel_id).
+        #[inline]
+        pub fn channel_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "ChannelRequestResolveQuestion", "channel_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`message_id` field](ChannelRequestResolveQuestion#structfield.message_id).
+        #[inline]
+        pub fn message_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(1, "ChannelRequestResolveQuestion", "message_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`idempotency_key` field](ChannelRequestResolveQuestion#structfield.idempotency_key).
+        #[inline]
+        pub fn idempotency_key(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(2, "ChannelRequestResolveQuestion", "idempotency_key")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`action` field](ChannelRequestResolveQuestion#structfield.action).
+        #[inline]
+        pub fn action(&self) -> ::planus::Result<self::QuestionActionRef<'a>> {
+            
+            
+              
+              self.0.access_union_required(3, "ChannelRequestResolveQuestion", "action")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for ChannelRequestResolveQuestionRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("ChannelRequestResolveQuestionRef");
+        f.field("channel_id", &self.channel_id());f.field("message_id", &self.message_id());f.field("idempotency_key", &self.idempotency_key());f.field("action", &self.action());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<ChannelRequestResolveQuestionRef<'a>> for ChannelRequestResolveQuestion {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: ChannelRequestResolveQuestionRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            channel_id: ::core::convert::Into::into(value.channel_id()?),message_id: ::core::convert::Into::into(value.message_id()?),idempotency_key: ::core::convert::Into::into(value.idempotency_key()?),action: ::core::convert::TryInto::try_into(value.action()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for ChannelRequestResolveQuestionRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for ChannelRequestResolveQuestionRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[ChannelRequestResolveQuestionRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<ChannelRequestResolveQuestion>> for ChannelRequestResolveQuestion {
+    type Value = ::planus::Offset<ChannelRequestResolveQuestion>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<ChannelRequestResolveQuestion>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestResolveQuestionRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[ChannelRequestResolveQuestionRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The union `ChannelRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:548`
+/// * Union `ChannelRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:581`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -59654,6 +64081,9 @@ pub enum ChannelRequest{
     
         /// The variant of type `ChannelRequestGetAttachmentThumbnail` in the union `ChannelRequest`
         ChannelRequestGetAttachmentThumbnail(::planus::alloc::boxed::Box<self::ChannelRequestGetAttachmentThumbnail>),
+    
+        /// The variant of type `ChannelRequestResolveQuestion` in the union `ChannelRequest`
+        ChannelRequestResolveQuestion(::planus::alloc::boxed::Box<self::ChannelRequestResolveQuestion>),
     
 }
 
@@ -59865,6 +64295,14 @@ impl ChannelRequest {
         ::planus::UnionOffset::new(25, value.prepare(builder).downcast())
     }
 
+    #[inline]
+    pub fn create_channel_request_resolve_question(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::ChannelRequestResolveQuestion>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(26, value.prepare(builder).downcast())
+    }
+
     
 }
 
@@ -59899,6 +64337,7 @@ impl ::planus::WriteAsUnion<ChannelRequest> for ChannelRequest {
             Self::ChannelRequestFileStatus(value) => Self::create_channel_request_file_status(builder, value),
             Self::ChannelRequestReadFile(value) => Self::create_channel_request_read_file(builder, value),
             Self::ChannelRequestGetAttachmentThumbnail(value) => Self::create_channel_request_get_attachment_thumbnail(builder, value),
+            Self::ChannelRequestResolveQuestion(value) => Self::create_channel_request_resolve_question(builder, value),
             
         }
     }
@@ -60167,6 +64606,16 @@ impl ChannelRequestBuilder<::planus::Uninitialized> {
         value: T,
     ) -> ChannelRequestBuilder<::planus::Initialized<25, T>>
         where T: ::planus::WriteAsOffset<self::ChannelRequestGetAttachmentThumbnail> {
+        ChannelRequestBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`ChannelRequestResolveQuestion` variant](ChannelRequest#variant.ChannelRequestResolveQuestion).
+    #[inline]
+    pub fn channel_request_resolve_question<T>(
+        self,
+        value: T,
+    ) -> ChannelRequestBuilder<::planus::Initialized<26, T>>
+        where T: ::planus::WriteAsOffset<self::ChannelRequestResolveQuestion> {
         ChannelRequestBuilder(::planus::Initialized(value))
     }
 
@@ -60608,6 +65057,23 @@ impl<T> ::planus::WriteAsOptionalUnion<ChannelRequest> for ChannelRequestBuilder
         ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
     }
 }
+impl<T> ::planus::WriteAsUnion<ChannelRequest> for ChannelRequestBuilder<::planus::Initialized<26, T>>
+    where T: ::planus::WriteAsOffset<self::ChannelRequestResolveQuestion>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<ChannelRequest> {
+        ::planus::UnionOffset::new(26, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<ChannelRequest> for ChannelRequestBuilder<::planus::Initialized<26, T>>
+    where T: ::planus::WriteAsOffset<self::ChannelRequestResolveQuestion>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<ChannelRequest>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
 
 
 /// Reference to a deserialized [ChannelRequest].
@@ -60638,6 +65104,7 @@ pub enum ChannelRequestRef<'a>{
     ChannelRequestFileStatus(self::ChannelRequestFileStatusRef<'a>),
     ChannelRequestReadFile(self::ChannelRequestReadFileRef<'a>),
     ChannelRequestGetAttachmentThumbnail(self::ChannelRequestGetAttachmentThumbnailRef<'a>),
+    ChannelRequestResolveQuestion(self::ChannelRequestResolveQuestionRef<'a>),
     
 }
 
@@ -60723,6 +65190,9 @@ impl<'a> ::core::convert::TryFrom<ChannelRequestRef<'a>> for ChannelRequest {
                 ChannelRequestRef::ChannelRequestGetAttachmentThumbnail(value) => Self::ChannelRequestGetAttachmentThumbnail(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
                 
             
+                ChannelRequestRef::ChannelRequestResolveQuestion(value) => Self::ChannelRequestResolveQuestion(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
         })
     }
 }
@@ -60732,7 +65202,7 @@ impl<'a> ::core::convert::TryFrom<ChannelRequestRef<'a>> for ChannelRequest {
 impl<'a> ::planus::TableReadUnion<'a> for ChannelRequestRef<'a> {
     fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
         match tag {
-            1 => ::core::result::Result::Ok(Self::ChannelRequestList(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::ChannelRequestListMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::ChannelRequestCreate(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::ChannelRequestSetSettings(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::ChannelRequestSetMembership(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::ChannelRequestPost(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::ChannelRequestHistory(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::ChannelRequestRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::ChannelRequestMarkRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::ChannelRequestSubscribe(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::ChannelRequestUploadAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::ChannelRequestGetAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::ChannelRequestListArchivedWorkspaces(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::ChannelRequestListExplicitMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::ChannelRequestCatalogSnapshot(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::ChannelRequestCatalogSubscribe(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::ChannelRequestUserRoster(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::ChannelRequestPostUser(::planus::TableRead::from_buffer(buffer, field_offset)?)),19 => ::core::result::Result::Ok(Self::ChannelRequestInviteUser(::planus::TableRead::from_buffer(buffer, field_offset)?)),20 => ::core::result::Result::Ok(Self::ChannelRequestPostUserWithCoordinator(::planus::TableRead::from_buffer(buffer, field_offset)?)),21 => ::core::result::Result::Ok(Self::ChannelRequestResolveAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),22 => ::core::result::Result::Ok(Self::ChannelRequestBeginFile(::planus::TableRead::from_buffer(buffer, field_offset)?)),23 => ::core::result::Result::Ok(Self::ChannelRequestFileStatus(::planus::TableRead::from_buffer(buffer, field_offset)?)),24 => ::core::result::Result::Ok(Self::ChannelRequestReadFile(::planus::TableRead::from_buffer(buffer, field_offset)?)),25 => ::core::result::Result::Ok(Self::ChannelRequestGetAttachmentThumbnail(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+            1 => ::core::result::Result::Ok(Self::ChannelRequestList(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::ChannelRequestListMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::ChannelRequestCreate(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::ChannelRequestSetSettings(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::ChannelRequestSetMembership(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::ChannelRequestPost(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::ChannelRequestHistory(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::ChannelRequestRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::ChannelRequestMarkRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::ChannelRequestSubscribe(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::ChannelRequestUploadAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::ChannelRequestGetAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::ChannelRequestListArchivedWorkspaces(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::ChannelRequestListExplicitMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::ChannelRequestCatalogSnapshot(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::ChannelRequestCatalogSubscribe(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::ChannelRequestUserRoster(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::ChannelRequestPostUser(::planus::TableRead::from_buffer(buffer, field_offset)?)),19 => ::core::result::Result::Ok(Self::ChannelRequestInviteUser(::planus::TableRead::from_buffer(buffer, field_offset)?)),20 => ::core::result::Result::Ok(Self::ChannelRequestPostUserWithCoordinator(::planus::TableRead::from_buffer(buffer, field_offset)?)),21 => ::core::result::Result::Ok(Self::ChannelRequestResolveAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),22 => ::core::result::Result::Ok(Self::ChannelRequestBeginFile(::planus::TableRead::from_buffer(buffer, field_offset)?)),23 => ::core::result::Result::Ok(Self::ChannelRequestFileStatus(::planus::TableRead::from_buffer(buffer, field_offset)?)),24 => ::core::result::Result::Ok(Self::ChannelRequestReadFile(::planus::TableRead::from_buffer(buffer, field_offset)?)),25 => ::core::result::Result::Ok(Self::ChannelRequestGetAttachmentThumbnail(::planus::TableRead::from_buffer(buffer, field_offset)?)),26 => ::core::result::Result::Ok(Self::ChannelRequestResolveQuestion(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
         }
     }
 }
@@ -60748,7 +65218,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelRequestRef<'a> {
 /// The table `OperationChannels` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationChannels` in the file `crates/bkpr-protocol/src/wire/native.fbs:575`
+/// * Table `OperationChannels` in the file `crates/bkpr-protocol/src/wire/native.fbs:609`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -61247,7 +65717,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationChannelsRef<'a> {
 /// The enum `WorkspaceRole` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `WorkspaceRole` in the file `crates/bkpr-protocol/src/wire/native.fbs:580`
+/// * Enum `WorkspaceRole` in the file `crates/bkpr-protocol/src/wire/native.fbs:614`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum WorkspaceRole {
     
         /// The variant `Coordinator` in the enum `WorkspaceRole`
@@ -61386,7 +65856,7 @@ unsafe impl ::planus::VectorWrite<WorkspaceRole> for WorkspaceRole {
 /// The enum `RoleOrigin` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `RoleOrigin` in the file `crates/bkpr-protocol/src/wire/native.fbs:581`
+/// * Enum `RoleOrigin` in the file `crates/bkpr-protocol/src/wire/native.fbs:615`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum RoleOrigin {
     
         /// The variant `Approval` in the enum `RoleOrigin`
@@ -61529,7 +65999,7 @@ unsafe impl ::planus::VectorWrite<RoleOrigin> for RoleOrigin {
 /// The table `RoleRequestActivity` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:582`
+/// * Table `RoleRequestActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:616`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -61845,7 +66315,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestActivityRef<'a> {
 /// The table `RoleRequestSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:583`
+/// * Table `RoleRequestSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:617`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -62071,7 +66541,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestSnapshotRef<'a> {
 /// The table `RoleRequestDecide` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestDecide` in the file `crates/bkpr-protocol/src/wire/native.fbs:584`
+/// * Table `RoleRequestDecide` in the file `crates/bkpr-protocol/src/wire/native.fbs:618`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -62827,7 +67297,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestDecideRef<'a> {
 /// The table `RoleRequestSet` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestSet` in the file `crates/bkpr-protocol/src/wire/native.fbs:591`
+/// * Table `RoleRequestSet` in the file `crates/bkpr-protocol/src/wire/native.fbs:625`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -63346,7 +67816,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestSetRef<'a> {
 /// The union `RoleRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RoleRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:596`
+/// * Union `RoleRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:630`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -63617,7 +68087,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RoleRequestRef<'a> {
 /// The table `OperationRoles` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationRoles` in the file `crates/bkpr-protocol/src/wire/native.fbs:597`
+/// * Table `OperationRoles` in the file `crates/bkpr-protocol/src/wire/native.fbs:631`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -63912,7 +68382,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationRolesRef<'a> {
 /// The table `GraphicalSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `GraphicalSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:598`
+/// * Table `GraphicalSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:632`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -64423,7 +68893,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for GraphicalSplitRef<'a> {
 /// The table `GraphicalPlacement` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `GraphicalPlacement` in the file `crates/bkpr-protocol/src/wire/native.fbs:603`
+/// * Table `GraphicalPlacement` in the file `crates/bkpr-protocol/src/wire/native.fbs:637`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -65313,7 +69783,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for GraphicalPlacementRef<'a> {
 /// The table `OperationGraphicalAttach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationGraphicalAttach` in the file `crates/bkpr-protocol/src/wire/native.fbs:611`
+/// * Table `OperationGraphicalAttach` in the file `crates/bkpr-protocol/src/wire/native.fbs:645`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -65796,7 +70266,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationGraphicalAttachRef<'a> {
 /// The table `OperationGraphicalLaunch` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationGraphicalLaunch` in the file `crates/bkpr-protocol/src/wire/native.fbs:616`
+/// * Table `OperationGraphicalLaunch` in the file `crates/bkpr-protocol/src/wire/native.fbs:650`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -66822,7 +71292,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationGraphicalLaunchRef<'a> {
 /// The enum `ChatPlacementKind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ChatPlacementKind` in the file `crates/bkpr-protocol/src/wire/native.fbs:625`
+/// * Enum `ChatPlacementKind` in the file `crates/bkpr-protocol/src/wire/native.fbs:659`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ChatPlacementKind {
     
         /// The variant `Current` in the enum `ChatPlacementKind`
@@ -66969,7 +71439,7 @@ unsafe impl ::planus::VectorWrite<ChatPlacementKind> for ChatPlacementKind {
 /// The table `OperationChatOpen` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationChatOpen` in the file `crates/bkpr-protocol/src/wire/native.fbs:626`
+/// * Table `OperationChatOpen` in the file `crates/bkpr-protocol/src/wire/native.fbs:660`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -67746,7 +72216,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationChatOpenRef<'a> {
 /// The enum `GuiPlacement` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `GuiPlacement` in the file `crates/bkpr-protocol/src/wire/native.fbs:633`
+/// * Enum `GuiPlacement` in the file `crates/bkpr-protocol/src/wire/native.fbs:667`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum GuiPlacement {
     
         /// The variant `Replace` in the enum `GuiPlacement`
@@ -67897,7 +72367,7 @@ unsafe impl ::planus::VectorWrite<GuiPlacement> for GuiPlacement {
 /// The table `OperationPaneGuiLaunch` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationPaneGuiLaunch` in the file `crates/bkpr-protocol/src/wire/native.fbs:634`
+/// * Table `OperationPaneGuiLaunch` in the file `crates/bkpr-protocol/src/wire/native.fbs:668`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -68391,7 +72861,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationPaneGuiLaunchRef<'a> {
 /// The table `DisplayTarget` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayTarget` in the file `crates/bkpr-protocol/src/wire/native.fbs:639`
+/// * Table `DisplayTarget` in the file `crates/bkpr-protocol/src/wire/native.fbs:673`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -68995,7 +73465,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayTargetRef<'a> {
 /// The table `DisplayAgent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayAgent` in the file `crates/bkpr-protocol/src/wire/native.fbs:645`
+/// * Table `DisplayAgent` in the file `crates/bkpr-protocol/src/wire/native.fbs:679`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -69397,7 +73867,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayAgentRef<'a> {
 /// The table `DisplayGeometry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayGeometry` in the file `crates/bkpr-protocol/src/wire/native.fbs:649`
+/// * Table `DisplayGeometry` in the file `crates/bkpr-protocol/src/wire/native.fbs:683`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -69919,7 +74389,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayGeometryRef<'a> {
 /// The table `DisplayKey` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayKey` in the file `crates/bkpr-protocol/src/wire/native.fbs:650`
+/// * Table `DisplayKey` in the file `crates/bkpr-protocol/src/wire/native.fbs:684`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -70332,7 +74802,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayKeyRef<'a> {
 /// The table `DisplayPointer` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayPointer` in the file `crates/bkpr-protocol/src/wire/native.fbs:651`
+/// * Table `DisplayPointer` in the file `crates/bkpr-protocol/src/wire/native.fbs:685`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -70854,7 +75324,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayPointerRef<'a> {
 /// The enum `DisplayWheelDirection` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `DisplayWheelDirection` in the file `crates/bkpr-protocol/src/wire/native.fbs:652`
+/// * Enum `DisplayWheelDirection` in the file `crates/bkpr-protocol/src/wire/native.fbs:686`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum DisplayWheelDirection {
     
         /// The variant `Unspecified` in the enum `DisplayWheelDirection`
@@ -71009,7 +75479,7 @@ unsafe impl ::planus::VectorWrite<DisplayWheelDirection> for DisplayWheelDirecti
 /// The table `DisplayWheel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayWheel` in the file `crates/bkpr-protocol/src/wire/native.fbs:653`
+/// * Table `DisplayWheel` in the file `crates/bkpr-protocol/src/wire/native.fbs:687`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -71652,7 +76122,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayWheelRef<'a> {
 /// The union `DisplayInput` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayInput` in the file `crates/bkpr-protocol/src/wire/native.fbs:659`
+/// * Union `DisplayInput` in the file `crates/bkpr-protocol/src/wire/native.fbs:693`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -71880,7 +76350,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayInputRef<'a> {
 /// The table `DisplayOpen` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayOpen` in the file `crates/bkpr-protocol/src/wire/native.fbs:660`
+/// * Table `DisplayOpen` in the file `crates/bkpr-protocol/src/wire/native.fbs:694`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72106,7 +76576,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayOpenRef<'a> {
 /// The table `DisplayInspect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayInspect` in the file `crates/bkpr-protocol/src/wire/native.fbs:661`
+/// * Table `DisplayInspect` in the file `crates/bkpr-protocol/src/wire/native.fbs:695`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72332,7 +76802,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayInspectRef<'a> {
 /// The table `DisplayGrant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:662`
+/// * Table `DisplayGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:696`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72732,7 +77202,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayGrantRef<'a> {
 /// The table `DisplayRevoke` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayRevoke` in the file `crates/bkpr-protocol/src/wire/native.fbs:663`
+/// * Table `DisplayRevoke` in the file `crates/bkpr-protocol/src/wire/native.fbs:697`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -73048,7 +77518,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayRevokeRef<'a> {
 /// The table `DisplayTakeover` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayTakeover` in the file `crates/bkpr-protocol/src/wire/native.fbs:664`
+/// * Table `DisplayTakeover` in the file `crates/bkpr-protocol/src/wire/native.fbs:698`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -73364,7 +77834,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayTakeoverRef<'a> {
 /// The table `DisplaySend` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplaySend` in the file `crates/bkpr-protocol/src/wire/native.fbs:665`
+/// * Table `DisplaySend` in the file `crates/bkpr-protocol/src/wire/native.fbs:699`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -73846,7 +78316,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplaySendRef<'a> {
 /// The table `DisplayRelease` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayRelease` in the file `crates/bkpr-protocol/src/wire/native.fbs:670`
+/// * Table `DisplayRelease` in the file `crates/bkpr-protocol/src/wire/native.fbs:704`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74162,7 +78632,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayReleaseRef<'a> {
 /// The table `DisplayFocus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:671`
+/// * Table `DisplayFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:705`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74591,7 +79061,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayFocusRef<'a> {
 /// The table `DisplayViewport` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayViewport` in the file `crates/bkpr-protocol/src/wire/native.fbs:672`
+/// * Table `DisplayViewport` in the file `crates/bkpr-protocol/src/wire/native.fbs:706`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74817,7 +79287,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayViewportRef<'a> {
 /// The table `DisplayModifiedFocus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayModifiedFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:673`
+/// * Table `DisplayModifiedFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:707`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -75301,7 +79771,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayModifiedFocusRef<'a> {
 /// The union `DisplayAction` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:678`
+/// * Union `DisplayAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:712`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -75830,7 +80300,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayActionRef<'a> {
 /// The table `OperationDisplay` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationDisplay` in the file `crates/bkpr-protocol/src/wire/native.fbs:682`
+/// * Table `OperationDisplay` in the file `crates/bkpr-protocol/src/wire/native.fbs:716`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76208,7 +80678,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationDisplayRef<'a> {
 /// The table `UsageCursor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageCursor` in the file `crates/bkpr-protocol/src/wire/native.fbs:686`
+/// * Table `UsageCursor` in the file `crates/bkpr-protocol/src/wire/native.fbs:720`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76610,7 +81080,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageCursorRef<'a> {
 /// The table `UsageSelection` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageSelection` in the file `crates/bkpr-protocol/src/wire/native.fbs:690`
+/// * Table `UsageSelection` in the file `crates/bkpr-protocol/src/wire/native.fbs:724`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -77129,7 +81599,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageSelectionRef<'a> {
 /// The table `UsageWindow` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageWindow` in the file `crates/bkpr-protocol/src/wire/native.fbs:695`
+/// * Table `UsageWindow` in the file `crates/bkpr-protocol/src/wire/native.fbs:729`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -79453,7 +83923,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageWindowRef<'a> {
 /// The table `AccountUsage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AccountUsage` in the file `crates/bkpr-protocol/src/wire/native.fbs:711`
+/// * Table `AccountUsage` in the file `crates/bkpr-protocol/src/wire/native.fbs:745`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -80856,7 +85326,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AccountUsageRef<'a> {
 /// The table `UsageVersionRequirement` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageVersionRequirement` in the file `crates/bkpr-protocol/src/wire/native.fbs:722`
+/// * Table `UsageVersionRequirement` in the file `crates/bkpr-protocol/src/wire/native.fbs:756`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -81260,7 +85730,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageVersionRequirementRef<'a> {
 /// The table `UsageReport` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageReport` in the file `crates/bkpr-protocol/src/wire/native.fbs:726`
+/// * Table `UsageReport` in the file `crates/bkpr-protocol/src/wire/native.fbs:760`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -81883,7 +86353,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageReportRef<'a> {
 /// The table `OperationUsage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationUsage` in the file `crates/bkpr-protocol/src/wire/native.fbs:732`
+/// * Table `OperationUsage` in the file `crates/bkpr-protocol/src/wire/native.fbs:766`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -82413,7 +86883,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationUsageRef<'a> {
 /// The table `OperationHarnessUsage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationHarnessUsage` in the file `crates/bkpr-protocol/src/wire/native.fbs:737`
+/// * Table `OperationHarnessUsage` in the file `crates/bkpr-protocol/src/wire/native.fbs:771`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -82896,7 +87366,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationHarnessUsageRef<'a> {
 /// The table `OperationManagedHarnesses` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationManagedHarnesses` in the file `crates/bkpr-protocol/src/wire/native.fbs:742`
+/// * Table `OperationManagedHarnesses` in the file `crates/bkpr-protocol/src/wire/native.fbs:776`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -83122,7 +87592,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationManagedHarnessesRef<'a> {
 /// The table `OperationManagedWindowCreate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationManagedWindowCreate` in the file `crates/bkpr-protocol/src/wire/native.fbs:745`
+/// * Table `OperationManagedWindowCreate` in the file `crates/bkpr-protocol/src/wire/native.fbs:779`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -83745,7 +88215,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationManagedWindowCreateRef<'a> {
 /// The union `Operation` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Operation` in the file `crates/bkpr-protocol/src/wire/native.fbs:751`
+/// * Union `Operation` in the file `crates/bkpr-protocol/src/wire/native.fbs:785`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -85822,7 +90292,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for OperationRef<'a> {
 /// The table `PaneRequestInspect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestInspect` in the file `crates/bkpr-protocol/src/wire/native.fbs:799`
+/// * Table `PaneRequestInspect` in the file `crates/bkpr-protocol/src/wire/native.fbs:833`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -86048,7 +90518,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestInspectRef<'a> {
 /// The table `PaneRequestAttach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestAttach` in the file `crates/bkpr-protocol/src/wire/native.fbs:802`
+/// * Table `PaneRequestAttach` in the file `crates/bkpr-protocol/src/wire/native.fbs:836`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -86353,7 +90823,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestAttachRef<'a> {
 /// The table `PaneRequestUpdate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestUpdate` in the file `crates/bkpr-protocol/src/wire/native.fbs:805`
+/// * Table `PaneRequestUpdate` in the file `crates/bkpr-protocol/src/wire/native.fbs:839`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -86742,7 +91212,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestUpdateRef<'a> {
 /// The table `PaneRequestDetach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestDetach` in the file `crates/bkpr-protocol/src/wire/native.fbs:809`
+/// * Table `PaneRequestDetach` in the file `crates/bkpr-protocol/src/wire/native.fbs:843`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87047,7 +91517,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestDetachRef<'a> {
 /// The table `PaneRequestPoll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPoll` in the file `crates/bkpr-protocol/src/wire/native.fbs:812`
+/// * Table `PaneRequestPoll` in the file `crates/bkpr-protocol/src/wire/native.fbs:846`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -88270,7 +92740,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPollRef<'a> {
 /// The table `PaneRequestPin` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPin` in the file `crates/bkpr-protocol/src/wire/native.fbs:822`
+/// * Table `PaneRequestPin` in the file `crates/bkpr-protocol/src/wire/native.fbs:856`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -88680,7 +93150,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPinRef<'a> {
 /// The table `PaneRequestInput` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestInput` in the file `crates/bkpr-protocol/src/wire/native.fbs:826`
+/// * Table `PaneRequestInput` in the file `crates/bkpr-protocol/src/wire/native.fbs:860`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -89069,7 +93539,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestInputRef<'a> {
 /// The table `PaneRequestPaste` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPaste` in the file `crates/bkpr-protocol/src/wire/native.fbs:830`
+/// * Table `PaneRequestPaste` in the file `crates/bkpr-protocol/src/wire/native.fbs:864`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -89458,7 +93928,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPasteRef<'a> {
 /// The table `PaneRequestPasteContents` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPasteContents` in the file `crates/bkpr-protocol/src/wire/native.fbs:834`
+/// * Table `PaneRequestPasteContents` in the file `crates/bkpr-protocol/src/wire/native.fbs:868`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -90077,7 +94547,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPasteContentsRef<'a> {
 /// The table `PaneRequestKey` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestKey` in the file `crates/bkpr-protocol/src/wire/native.fbs:840`
+/// * Table `PaneRequestKey` in the file `crates/bkpr-protocol/src/wire/native.fbs:874`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -90466,7 +94936,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestKeyRef<'a> {
 /// The table `PaneRequestMouse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestMouse` in the file `crates/bkpr-protocol/src/wire/native.fbs:844`
+/// * Table `PaneRequestMouse` in the file `crates/bkpr-protocol/src/wire/native.fbs:878`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -90855,7 +95325,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestMouseRef<'a> {
 /// The table `PaneRequestFocus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:848`
+/// * Table `PaneRequestFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:882`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -91257,7 +95727,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestFocusRef<'a> {
 /// The table `PaneRequestScroll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestScroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:852`
+/// * Table `PaneRequestScroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:886`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -91659,7 +96129,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestScrollRef<'a> {
 /// The table `PaneRequestSelect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestSelect` in the file `crates/bkpr-protocol/src/wire/native.fbs:856`
+/// * Table `PaneRequestSelect` in the file `crates/bkpr-protocol/src/wire/native.fbs:890`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -92048,7 +96518,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestSelectRef<'a> {
 /// The table `PaneRequestCopySelection` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestCopySelection` in the file `crates/bkpr-protocol/src/wire/native.fbs:860`
+/// * Table `PaneRequestCopySelection` in the file `crates/bkpr-protocol/src/wire/native.fbs:894`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -92353,7 +96823,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestCopySelectionRef<'a> {
 /// The table `PaneRequestSearch` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestSearch` in the file `crates/bkpr-protocol/src/wire/native.fbs:863`
+/// * Table `PaneRequestSearch` in the file `crates/bkpr-protocol/src/wire/native.fbs:897`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -92731,7 +97201,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestSearchRef<'a> {
 /// The table `PaneRequestClipboard` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestClipboard` in the file `crates/bkpr-protocol/src/wire/native.fbs:867`
+/// * Table `PaneRequestClipboard` in the file `crates/bkpr-protocol/src/wire/native.fbs:901`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -93214,7 +97684,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestClipboardRef<'a> {
 /// The table `PaneRequestColors` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestColors` in the file `crates/bkpr-protocol/src/wire/native.fbs:872`
+/// * Table `PaneRequestColors` in the file `crates/bkpr-protocol/src/wire/native.fbs:906`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94317,7 +98787,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestColorsRef<'a> {
 /// The table `PaneRequestTerminate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestTerminate` in the file `crates/bkpr-protocol/src/wire/native.fbs:881`
+/// * Table `PaneRequestTerminate` in the file `crates/bkpr-protocol/src/wire/native.fbs:915`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94622,7 +99092,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestTerminateRef<'a> {
 /// The table `PaneRequestShutdown` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestShutdown` in the file `crates/bkpr-protocol/src/wire/native.fbs:884`
+/// * Table `PaneRequestShutdown` in the file `crates/bkpr-protocol/src/wire/native.fbs:918`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94848,7 +99318,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestShutdownRef<'a> {
 /// The table `PaneRequestImageResource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:888`
+/// * Table `PaneRequestImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:922`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -95237,7 +99707,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestImageResourceRef<'a> {
 /// The table `PaneRequestActivate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestActivate` in the file `crates/bkpr-protocol/src/wire/native.fbs:892`
+/// * Table `PaneRequestActivate` in the file `crates/bkpr-protocol/src/wire/native.fbs:926`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -95626,7 +100096,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestActivateRef<'a> {
 /// The table `PaneRequestAttachDeferred` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestAttachDeferred` in the file `crates/bkpr-protocol/src/wire/native.fbs:896`
+/// * Table `PaneRequestAttachDeferred` in the file `crates/bkpr-protocol/src/wire/native.fbs:930`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -95931,7 +100401,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestAttachDeferredRef<'a> {
 /// The union `PaneRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `PaneRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:899`
+/// * Union `PaneRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:933`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -97019,7 +101489,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PaneRequestRef<'a> {
 /// The table `SearchActionQuery` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionQuery` in the file `crates/bkpr-protocol/src/wire/native.fbs:900`
+/// * Table `SearchActionQuery` in the file `crates/bkpr-protocol/src/wire/native.fbs:934`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97324,7 +101794,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionQueryRef<'a> {
 /// The table `SearchActionNext` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionNext` in the file `crates/bkpr-protocol/src/wire/native.fbs:903`
+/// * Table `SearchActionNext` in the file `crates/bkpr-protocol/src/wire/native.fbs:937`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97550,7 +102020,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionNextRef<'a> {
 /// The table `SearchActionPrevious` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionPrevious` in the file `crates/bkpr-protocol/src/wire/native.fbs:906`
+/// * Table `SearchActionPrevious` in the file `crates/bkpr-protocol/src/wire/native.fbs:940`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97776,7 +102246,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionPreviousRef<'a> {
 /// The table `SearchActionClear` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionClear` in the file `crates/bkpr-protocol/src/wire/native.fbs:909`
+/// * Table `SearchActionClear` in the file `crates/bkpr-protocol/src/wire/native.fbs:943`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -98002,7 +102472,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionClearRef<'a> {
 /// The union `SearchAction` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `SearchAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:912`
+/// * Union `SearchAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:946`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -98273,7 +102743,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for SearchActionRef<'a> {
 /// The table `LayoutNodeLeaf` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeLeaf` in the file `crates/bkpr-protocol/src/wire/native.fbs:913`
+/// * Table `LayoutNodeLeaf` in the file `crates/bkpr-protocol/src/wire/native.fbs:947`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -98578,7 +103048,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeLeafRef<'a> {
 /// The table `LayoutNodeSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:916`
+/// * Table `LayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:950`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -99176,7 +103646,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeSplitRef<'a> {
 /// The table `LayoutNodeGraphical` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeGraphical` in the file `crates/bkpr-protocol/src/wire/native.fbs:922`
+/// * Table `LayoutNodeGraphical` in the file `crates/bkpr-protocol/src/wire/native.fbs:956`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -99481,7 +103951,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeGraphicalRef<'a> {
 /// The table `LayoutNodeChat` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeChat` in the file `crates/bkpr-protocol/src/wire/native.fbs:925`
+/// * Table `LayoutNodeChat` in the file `crates/bkpr-protocol/src/wire/native.fbs:959`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -99786,7 +104256,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeChatRef<'a> {
 /// The union `LayoutNode` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `LayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:928`
+/// * Union `LayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:962`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -100057,7 +104527,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for LayoutNodeRef<'a> {
 /// The table `SpawnLayoutNodeExisting` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeExisting` in the file `crates/bkpr-protocol/src/wire/native.fbs:929`
+/// * Table `SpawnLayoutNodeExisting` in the file `crates/bkpr-protocol/src/wire/native.fbs:963`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -100362,7 +104832,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeExistingRef<'a> {
 /// The table `SpawnLayoutNodeNew` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeNew` in the file `crates/bkpr-protocol/src/wire/native.fbs:932`
+/// * Table `SpawnLayoutNodeNew` in the file `crates/bkpr-protocol/src/wire/native.fbs:966`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -100667,7 +105137,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeNewRef<'a> {
 /// The table `SpawnLayoutNodeSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:935`
+/// * Table `SpawnLayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:969`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -101265,7 +105735,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeSplitRef<'a> {
 /// The union `SpawnLayoutNode` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `SpawnLayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:941`
+/// * Union `SpawnLayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:975`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -101493,7 +105963,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for SpawnLayoutNodeRef<'a> {
 /// The table `NativeConversation` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NativeConversation` in the file `crates/bkpr-protocol/src/wire/native.fbs:942`
+/// * Table `NativeConversation` in the file `crates/bkpr-protocol/src/wire/native.fbs:976`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -102004,7 +106474,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NativeConversationRef<'a> {
 /// The table `AgentBindingGuard` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentBindingGuard` in the file `crates/bkpr-protocol/src/wire/native.fbs:947`
+/// * Table `AgentBindingGuard` in the file `crates/bkpr-protocol/src/wire/native.fbs:981`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -102393,7 +106863,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentBindingGuardRef<'a> {
 /// The table `CaptureEventBind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventBind` in the file `crates/bkpr-protocol/src/wire/native.fbs:951`
+/// * Table `CaptureEventBind` in the file `crates/bkpr-protocol/src/wire/native.fbs:985`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103025,7 +107495,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventBindRef<'a> {
 /// The table `CaptureEventError` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventError` in the file `crates/bkpr-protocol/src/wire/native.fbs:957`
+/// * Table `CaptureEventError` in the file `crates/bkpr-protocol/src/wire/native.fbs:991`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103330,7 +107800,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventErrorRef<'a> {
 /// The table `CaptureEventEnd` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:960`
+/// * Table `CaptureEventEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:994`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103556,7 +108026,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventEndRef<'a> {
 /// The table `CaptureEventPromptSubmitted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventPromptSubmitted` in the file `crates/bkpr-protocol/src/wire/native.fbs:963`
+/// * Table `CaptureEventPromptSubmitted` in the file `crates/bkpr-protocol/src/wire/native.fbs:997`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103958,7 +108428,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventPromptSubmittedRef<'a> {
 /// The table `CaptureEventStatusEnroll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventStatusEnroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:967`
+/// * Table `CaptureEventStatusEnroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:1001`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -104360,7 +108830,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventStatusEnrollRef<'a> {
 /// The table `CaptureEventStatusReport` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventStatusReport` in the file `crates/bkpr-protocol/src/wire/native.fbs:971`
+/// * Table `CaptureEventStatusReport` in the file `crates/bkpr-protocol/src/wire/native.fbs:1005`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -105125,7 +109595,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventStatusReportRef<'a> {
 /// The table `CaptureEventUnbind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventUnbind` in the file `crates/bkpr-protocol/src/wire/native.fbs:978`
+/// * Table `CaptureEventUnbind` in the file `crates/bkpr-protocol/src/wire/native.fbs:1012`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -105655,7 +110125,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventUnbindRef<'a> {
 /// The table `CaptureEventNativeContext` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventNativeContext` in the file `crates/bkpr-protocol/src/wire/native.fbs:983`
+/// * Table `CaptureEventNativeContext` in the file `crates/bkpr-protocol/src/wire/native.fbs:1017`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -106044,7 +110514,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventNativeContextRef<'a> {
 /// The enum `HarnessModelKind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `HarnessModelKind` in the file `crates/bkpr-protocol/src/wire/native.fbs:987`
+/// * Enum `HarnessModelKind` in the file `crates/bkpr-protocol/src/wire/native.fbs:1021`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum HarnessModelKind {
     
         /// The variant `Selected` in the enum `HarnessModelKind`
@@ -106187,7 +110657,7 @@ unsafe impl ::planus::VectorWrite<HarnessModelKind> for HarnessModelKind {
 /// The table `HarnessModel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `HarnessModel` in the file `crates/bkpr-protocol/src/wire/native.fbs:988`
+/// * Table `HarnessModel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1022`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -106825,7 +111295,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for HarnessModelRef<'a> {
 /// The table `CaptureEventModel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventModel` in the file `crates/bkpr-protocol/src/wire/native.fbs:994`
+/// * Table `CaptureEventModel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1028`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107331,7 +111801,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventModelRef<'a> {
 /// The union `CaptureEvent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `CaptureEvent` in the file `crates/bkpr-protocol/src/wire/native.fbs:999`
+/// * Union `CaptureEvent` in the file `crates/bkpr-protocol/src/wire/native.fbs:1033`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -107817,7 +112287,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for CaptureEventRef<'a> {
 /// The table `AgentRequestWhoami` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWhoami` in the file `crates/bkpr-protocol/src/wire/native.fbs:1000`
+/// * Table `AgentRequestWhoami` in the file `crates/bkpr-protocol/src/wire/native.fbs:1034`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -108133,7 +112603,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWhoamiRef<'a> {
 /// The table `AgentRequestControl` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestControl` in the file `crates/bkpr-protocol/src/wire/native.fbs:1003`
+/// * Table `AgentRequestControl` in the file `crates/bkpr-protocol/src/wire/native.fbs:1037`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -108632,7 +113102,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestControlRef<'a> {
 /// The table `AgentRequestSetTitle` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestSetTitle` in the file `crates/bkpr-protocol/src/wire/native.fbs:1008`
+/// * Table `AgentRequestSetTitle` in the file `crates/bkpr-protocol/src/wire/native.fbs:1042`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -108937,7 +113407,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestSetTitleRef<'a> {
 /// The table `AgentRequestDiscoverAgents` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestDiscoverAgents` in the file `crates/bkpr-protocol/src/wire/native.fbs:1011`
+/// * Table `AgentRequestDiscoverAgents` in the file `crates/bkpr-protocol/src/wire/native.fbs:1045`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -109878,7 +114348,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestDiscoverAgentsRef<'a> {
 /// The table `AgentRequestSendMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestSendMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1020`
+/// * Table `AgentRequestSendMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1054`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110104,7 +114574,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestSendMessageRef<'a> {
 /// The table `AgentRequestReadInbox` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReadInbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:1027`
+/// * Table `AgentRequestReadInbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:1061`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110330,7 +114800,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReadInboxRef<'a> {
 /// The table `AgentRequestReadMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReadMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1034`
+/// * Table `AgentRequestReadMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1068`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110556,7 +115026,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReadMessageRef<'a> {
 /// The table `AgentRequestAckMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestAckMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1039`
+/// * Table `AgentRequestAckMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1073`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110782,7 +115252,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestAckMessageRef<'a> {
 /// The table `AgentRequestInspectOutbox` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestInspectOutbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:1042`
+/// * Table `AgentRequestInspectOutbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:1076`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111008,7 +115478,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestInspectOutboxRef<'a> {
 /// The table `AgentRequestReceiverRegister` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReceiverRegister` in the file `crates/bkpr-protocol/src/wire/native.fbs:1047`
+/// * Table `AgentRequestReceiverRegister` in the file `crates/bkpr-protocol/src/wire/native.fbs:1081`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111519,7 +115989,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReceiverRegisterRef<'a> {
 /// The table `AgentRequestReceiverSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReceiverSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:1052`
+/// * Table `AgentRequestReceiverSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:1086`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111921,7 +116391,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReceiverSubscribeRef<'a> {
 /// The table `AgentRequestWakeValidate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWakeValidate` in the file `crates/bkpr-protocol/src/wire/native.fbs:1056`
+/// * Table `AgentRequestWakeValidate` in the file `crates/bkpr-protocol/src/wire/native.fbs:1090`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112419,7 +116889,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWakeValidateRef<'a> {
 /// The table `AgentRequestWakeOutcome` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:1061`
+/// * Table `AgentRequestWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:1095`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113008,7 +117478,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWakeOutcomeRef<'a> {
 /// The table `AgentRequestChannels` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannels` in the file `crates/bkpr-protocol/src/wire/native.fbs:1067`
+/// * Table `AgentRequestChannels` in the file `crates/bkpr-protocol/src/wire/native.fbs:1101`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113303,7 +117773,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelsRef<'a> {
 /// The table `AgentRequestChannelWake` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelWake` in the file `crates/bkpr-protocol/src/wire/native.fbs:1070`
+/// * Table `AgentRequestChannelWake` in the file `crates/bkpr-protocol/src/wire/native.fbs:1104`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113822,7 +118292,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelWakeRef<'a> {
 /// The table `AgentRequestChannelRead` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:1075`
+/// * Table `AgentRequestChannelRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:1109`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114457,7 +118927,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelReadRef<'a> {
 /// The table `AgentRequestChannelDirectPost` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelDirectPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:1081`
+/// * Table `AgentRequestChannelDirectPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:1115`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114846,7 +119316,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelDirectPostRef<'a> {
 /// The table `AgentRequestChannelAck` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelAck` in the file `crates/bkpr-protocol/src/wire/native.fbs:1085`
+/// * Table `AgentRequestChannelAck` in the file `crates/bkpr-protocol/src/wire/native.fbs:1119`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115235,7 +119705,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelAckRef<'a> {
 /// The table `AgentRequestRoleRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:1089`
+/// * Table `AgentRequestRoleRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:1123`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115551,7 +120021,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleRequestRef<'a> {
 /// The table `AgentRequestRoleRelease` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleRelease` in the file `crates/bkpr-protocol/src/wire/native.fbs:1090`
+/// * Table `AgentRequestRoleRelease` in the file `crates/bkpr-protocol/src/wire/native.fbs:1124`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115951,7 +120421,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleReleaseRef<'a> {
 /// The table `AgentRequestRoleStatus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:1091`
+/// * Table `AgentRequestRoleStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:1125`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116267,7 +120737,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleStatusRef<'a> {
 /// The table `AgentRequestDisplay` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestDisplay` in the file `crates/bkpr-protocol/src/wire/native.fbs:1092`
+/// * Table `AgentRequestDisplay` in the file `crates/bkpr-protocol/src/wire/native.fbs:1126`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116562,7 +121032,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestDisplayRef<'a> {
 /// The union `AgentRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `AgentRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:1093`
+/// * Union `AgentRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:1127`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -117607,7 +122077,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for AgentRequestRef<'a> {
 /// The table `AgentWakeOutcomeAccepted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeAccepted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1094`
+/// * Table `AgentWakeOutcomeAccepted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1128`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117833,7 +122303,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeAcceptedRef<'a> {
 /// The table `AgentWakeOutcomeFailed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeFailed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1097`
+/// * Table `AgentWakeOutcomeFailed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1131`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118138,7 +122608,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeFailedRef<'a> {
 /// The table `AgentWakeOutcomeUnknown` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeUnknown` in the file `crates/bkpr-protocol/src/wire/native.fbs:1100`
+/// * Table `AgentWakeOutcomeUnknown` in the file `crates/bkpr-protocol/src/wire/native.fbs:1134`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118443,7 +122913,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeUnknownRef<'a> {
 /// The union `AgentWakeOutcome` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `AgentWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:1103`
+/// * Union `AgentWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:1137`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -118671,7 +123141,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for AgentWakeOutcomeRef<'a> {
 /// The table `RequestFailureSessionClosing` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureSessionClosing` in the file `crates/bkpr-protocol/src/wire/native.fbs:1104`
+/// * Table `RequestFailureSessionClosing` in the file `crates/bkpr-protocol/src/wire/native.fbs:1138`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118987,7 +123457,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureSessionClosingRef<'a> {
 /// The table `RequestFailureBusy` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureBusy` in the file `crates/bkpr-protocol/src/wire/native.fbs:1107`
+/// * Table `RequestFailureBusy` in the file `crates/bkpr-protocol/src/wire/native.fbs:1141`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119292,7 +123762,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureBusyRef<'a> {
 /// The table `RequestFailureAuthorityChanged` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureAuthorityChanged` in the file `crates/bkpr-protocol/src/wire/native.fbs:1110`
+/// * Table `RequestFailureAuthorityChanged` in the file `crates/bkpr-protocol/src/wire/native.fbs:1144`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119608,7 +124078,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureAuthorityChangedRef<'a> {
 /// The table `RequestFailureManagedLaunchRejected` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureManagedLaunchRejected` in the file `crates/bkpr-protocol/src/wire/native.fbs:1113`
+/// * Table `RequestFailureManagedLaunchRejected` in the file `crates/bkpr-protocol/src/wire/native.fbs:1147`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119924,7 +124394,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureManagedLaunchRejectedRef<'a>
 /// The union `RequestFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RequestFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1116`
+/// * Union `RequestFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1150`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -120195,7 +124665,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RequestFailureRef<'a> {
 /// The table `OptionalU32` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalU32` in the file `crates/bkpr-protocol/src/wire/native.fbs:1117`
+/// * Table `OptionalU32` in the file `crates/bkpr-protocol/src/wire/native.fbs:1151`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -120511,7 +124981,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalU32Ref<'a> {
 /// The table `OptionalU64` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalU64` in the file `crates/bkpr-protocol/src/wire/native.fbs:1120`
+/// * Table `OptionalU64` in the file `crates/bkpr-protocol/src/wire/native.fbs:1154`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -120827,7 +125297,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalU64Ref<'a> {
 /// The table `OptionalPalette` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPalette` in the file `crates/bkpr-protocol/src/wire/native.fbs:1123`
+/// * Table `OptionalPalette` in the file `crates/bkpr-protocol/src/wire/native.fbs:1157`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -121132,7 +125602,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPaletteRef<'a> {
 /// The table `OptionalUsize` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalUsize` in the file `crates/bkpr-protocol/src/wire/native.fbs:1126`
+/// * Table `OptionalUsize` in the file `crates/bkpr-protocol/src/wire/native.fbs:1160`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -121448,7 +125918,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalUsizeRef<'a> {
 /// The table `NullValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NullValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1131`
+/// * Table `NullValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1165`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -121674,7 +126144,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NullValueRef<'a> {
 /// The table `BoolValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `BoolValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1132`
+/// * Table `BoolValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1166`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -121990,7 +126460,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for BoolValueRef<'a> {
 /// The table `SignedValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1133`
+/// * Table `SignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1167`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -122306,7 +126776,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SignedValueRef<'a> {
 /// The table `UnsignedValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UnsignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1134`
+/// * Table `UnsignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1168`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -122622,7 +127092,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UnsignedValueRef<'a> {
 /// The table `FloatValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `FloatValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1135`
+/// * Table `FloatValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1169`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -122938,7 +127408,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for FloatValueRef<'a> {
 /// The table `StringValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `StringValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1136`
+/// * Table `StringValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1170`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -123243,7 +127713,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for StringValueRef<'a> {
 /// The table `ArrayValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ArrayValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1137`
+/// * Table `ArrayValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1171`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -123548,7 +128018,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ArrayValueRef<'a> {
 /// The table `Entry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Entry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1138`
+/// * Table `Entry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1172`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -123926,7 +128396,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for EntryRef<'a> {
 /// The table `ObjectValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ObjectValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1139`
+/// * Table `ObjectValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:1173`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -124231,7 +128701,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ObjectValueRef<'a> {
 /// The union `ValueBody` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ValueBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1140`
+/// * Union `ValueBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1174`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -124674,7 +129144,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ValueBodyRef<'a> {
 /// The table `Value` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Value` in the file `crates/bkpr-protocol/src/wire/native.fbs:1141`
+/// * Table `Value` in the file `crates/bkpr-protocol/src/wire/native.fbs:1175`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -124969,7 +129439,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ValueRef<'a> {
 /// The table `ControlPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ControlPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1142`
+/// * Table `ControlPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1176`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -125264,7 +129734,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ControlPayloadRef<'a> {
 /// The table `PanePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PanePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1143`
+/// * Table `PanePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1177`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -125657,7 +130127,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PanePayloadRef<'a> {
 /// The enum `ImagePixelFormat` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ImagePixelFormat` in the file `crates/bkpr-protocol/src/wire/native.fbs:1147`
+/// * Enum `ImagePixelFormat` in the file `crates/bkpr-protocol/src/wire/native.fbs:1181`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ImagePixelFormat {
     
         /// The variant `Rgb` in the enum `ImagePixelFormat`
@@ -125808,7 +130278,7 @@ unsafe impl ::planus::VectorWrite<ImagePixelFormat> for ImagePixelFormat {
 /// The enum `ImageEncoding` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ImageEncoding` in the file `crates/bkpr-protocol/src/wire/native.fbs:1148`
+/// * Enum `ImageEncoding` in the file `crates/bkpr-protocol/src/wire/native.fbs:1182`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ImageEncoding {
     
         /// The variant `Raw` in the enum `ImageEncoding`
@@ -125951,7 +130421,7 @@ unsafe impl ::planus::VectorWrite<ImageEncoding> for ImageEncoding {
 /// The table `ImageDescriptor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:1149`
+/// * Table `ImageDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:1183`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -126716,7 +131186,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageDescriptorRef<'a> {
 /// The table `ImagePreparing` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImagePreparing` in the file `crates/bkpr-protocol/src/wire/native.fbs:1156`
+/// * Table `ImagePreparing` in the file `crates/bkpr-protocol/src/wire/native.fbs:1190`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -127021,7 +131491,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImagePreparingRef<'a> {
 /// The table `ImageStart` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageStart` in the file `crates/bkpr-protocol/src/wire/native.fbs:1157`
+/// * Table `ImageStart` in the file `crates/bkpr-protocol/src/wire/native.fbs:1191`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -127532,7 +132002,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageStartRef<'a> {
 /// The table `ImageData` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageData` in the file `crates/bkpr-protocol/src/wire/native.fbs:1162`
+/// * Table `ImageData` in the file `crates/bkpr-protocol/src/wire/native.fbs:1196`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -128028,7 +132498,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageDataRef<'a> {
 /// The table `ImageEnd` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:1163`
+/// * Table `ImageEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:1197`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -128430,7 +132900,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageEndRef<'a> {
 /// The union `ImageResource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:1164`
+/// * Union `ImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:1198`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -128701,7 +133171,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ImageResourceRef<'a> {
 /// The table `ImageResourcePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageResourcePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1165`
+/// * Table `ImageResourcePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1199`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -128996,7 +133466,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageResourcePayloadRef<'a> {
 /// The table `ChannelParticipant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelParticipant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1166`
+/// * Table `ChannelParticipant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1200`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -129489,10 +133959,640 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelParticipantRef<'a> {
 }
 
     
+/// The table `OpenQuestions` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `OpenQuestions` in the file `crates/bkpr-protocol/src/wire/native.fbs:1205`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct OpenQuestions{
+    
+        /// The field `count` in the table `OpenQuestions`
+        pub count: u32,
+        /// The field `oldest` in the table `OpenQuestions`
+        pub oldest: ::planus::alloc::string::String,
+        /// The field `oldest_sequence` in the table `OpenQuestions`
+        pub oldest_sequence: u64,
+        /// The field `needs_attention` in the table `OpenQuestions`
+        pub needs_attention: bool,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for OpenQuestions {
+    fn default() -> Self {
+        Self {
+        count: 0,
+        oldest: ::core::default::Default::default(),
+        oldest_sequence: 0,
+        needs_attention: false,
+        
+        }
+    }
+}
+
+
+impl OpenQuestions {
+    /// Creates a [OpenQuestionsBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> OpenQuestionsBuilder<()> {
+        OpenQuestionsBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_count: impl ::planus::WriteAsDefault<u32, u32>,
+        field_oldest: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_oldest_sequence: impl ::planus::WriteAsDefault<u64, u64>,
+        field_needs_attention: impl ::planus::WriteAsDefault<bool, bool>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_count = field_count.prepare(builder, &0);let prepared_oldest = field_oldest.prepare(builder);let prepared_oldest_sequence = field_oldest_sequence.prepare(builder, &0);let prepared_needs_attention = field_needs_attention.prepare(builder, &false);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<12> = ::core::default::Default::default();
+        if prepared_oldest_sequence.is_some() {table_writer.write_entry::<u64>(2);}if prepared_count.is_some() {table_writer.write_entry::<u32>(0);}table_writer.write_entry::<::planus::Offset<str>>(1);if prepared_needs_attention.is_some() {table_writer.write_entry::<bool>(3);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_oldest_sequence) = prepared_oldest_sequence {object_writer.write::<_, _, 8>(&prepared_oldest_sequence);}if let ::core::option::Option::Some(prepared_count) = prepared_count {object_writer.write::<_, _, 4>(&prepared_count);}object_writer.write::<_, _, 4>(&prepared_oldest);if let ::core::option::Option::Some(prepared_needs_attention) = prepared_needs_attention {object_writer.write::<_, _, 1>(&prepared_needs_attention);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<OpenQuestions>> for OpenQuestions {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OpenQuestions> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<OpenQuestions>> for OpenQuestions {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<OpenQuestions>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<OpenQuestions> for OpenQuestions {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OpenQuestions> {
+        OpenQuestions::create(
+            builder,
+        
+            
+            self.count,
+            
+        
+            
+            &self.oldest,
+            
+        
+            
+            self.oldest_sequence,
+            
+        
+            
+            self.needs_attention,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [OpenQuestions] type.
+///
+/// Can be created using the [OpenQuestions::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct OpenQuestionsBuilder<State>(State);
+
+impl<
+    
+> OpenQuestionsBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`count` field](OpenQuestions#structfield.count).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn count<T0>(self, value: T0) -> OpenQuestionsBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u32, u32>
+    {
+        OpenQuestionsBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`count` field](OpenQuestions#structfield.count) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn count_as_default(self) -> OpenQuestionsBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.count(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> OpenQuestionsBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`oldest` field](OpenQuestions#structfield.oldest).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn oldest<T1>(self, value: T1) -> OpenQuestionsBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;OpenQuestionsBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> OpenQuestionsBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`oldest_sequence` field](OpenQuestions#structfield.oldest_sequence).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn oldest_sequence<T2>(self, value: T2) -> OpenQuestionsBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;OpenQuestionsBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`oldest_sequence` field](OpenQuestions#structfield.oldest_sequence) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn oldest_sequence_as_default(self) -> OpenQuestionsBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.oldest_sequence(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> OpenQuestionsBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`needs_attention` field](OpenQuestions#structfield.needs_attention).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn needs_attention<T3>(self, value: T3) -> OpenQuestionsBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;OpenQuestionsBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`needs_attention` field](OpenQuestions#structfield.needs_attention) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn needs_attention_as_default(self) -> OpenQuestionsBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.needs_attention(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> OpenQuestionsBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [OpenQuestions].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<OpenQuestions>
+        where Self: ::planus::WriteAsOffset<OpenQuestions>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u32, u32>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<u64, u64>,
+    
+        T3: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAs<::planus::Offset<OpenQuestions>> for OpenQuestionsBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<OpenQuestions>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OpenQuestions> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u32, u32>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<u64, u64>,
+    
+        T3: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<OpenQuestions>> for OpenQuestionsBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<OpenQuestions>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<OpenQuestions>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u32, u32>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<u64, u64>,
+    
+        T3: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOffset<OpenQuestions> for OpenQuestionsBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OpenQuestions> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = &self.0;OpenQuestions::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [OpenQuestions].
+#[derive(Copy, Clone)]
+pub struct OpenQuestionsRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> OpenQuestionsRef<'a> {
+    
+        /// Getter for the [`count` field](OpenQuestions#structfield.count).
+        #[inline]
+        pub fn count(&self) -> ::planus::Result<u32> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "OpenQuestions", "count")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`oldest` field](OpenQuestions#structfield.oldest).
+        #[inline]
+        pub fn oldest(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(1, "OpenQuestions", "oldest")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`oldest_sequence` field](OpenQuestions#structfield.oldest_sequence).
+        #[inline]
+        pub fn oldest_sequence(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(2, "OpenQuestions", "oldest_sequence")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`needs_attention` field](OpenQuestions#structfield.needs_attention).
+        #[inline]
+        pub fn needs_attention(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(3, "OpenQuestions", "needs_attention")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for OpenQuestionsRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("OpenQuestionsRef");
+        f.field("count", &self.count());f.field("oldest", &self.oldest());f.field("oldest_sequence", &self.oldest_sequence());f.field("needs_attention", &self.needs_attention());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<OpenQuestionsRef<'a>> for OpenQuestions {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: OpenQuestionsRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            count: ::core::convert::TryInto::try_into(value.count()?)?,oldest: ::core::convert::Into::into(value.oldest()?),oldest_sequence: ::core::convert::TryInto::try_into(value.oldest_sequence()?)?,needs_attention: ::core::convert::TryInto::try_into(value.needs_attention()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for OpenQuestionsRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for OpenQuestionsRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[OpenQuestionsRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<OpenQuestions>> for OpenQuestions {
+    type Value = ::planus::Offset<OpenQuestions>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<OpenQuestions>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for OpenQuestionsRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[OpenQuestionsRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The table `ChannelSummary` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:1171`
+/// * Table `ChannelSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:1211`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -129520,7 +134620,11 @@ pub struct ChannelSummary{
         /// The field `role_thread` in the table `ChannelSummary`
         pub role_thread: ::core::option::Option<::planus::alloc::boxed::Box<self::RoleThread>>,
         /// The field `unread_attention_count` in the table `ChannelSummary`
-        pub unread_attention_count: u32,}
+        pub unread_attention_count: u32,
+        /// The field `open_questions` in the table `ChannelSummary`
+        pub open_questions: ::core::option::Option<::planus::alloc::boxed::Box<self::OpenQuestions>>,
+        /// The field `question_change` in the table `ChannelSummary`
+        pub question_change: u64,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -129538,6 +134642,8 @@ impl ::core::default::Default for ChannelSummary {
         direct: false,
         role_thread: ::core::default::Default::default(),
         unread_attention_count: 0,
+        open_questions: ::core::default::Default::default(),
+        question_change: 0,
         
         }
     }
@@ -129565,14 +134671,16 @@ impl ChannelSummary {
         field_direct: impl ::planus::WriteAsDefault<bool, bool>,
         field_role_thread: impl ::planus::WriteAsOptional<::planus::Offset<self::RoleThread>>,
         field_unread_attention_count: impl ::planus::WriteAsDefault<u32, u32>,
+        field_open_questions: impl ::planus::WriteAsOptional<::planus::Offset<self::OpenQuestions>>,
+        field_question_change: impl ::planus::WriteAsDefault<u64, u64>,
         
-    ) -> ::planus::Offset<Self> {let prepared_id = field_id.prepare(builder);let prepared_workspace_id = field_workspace_id.prepare(builder);let prepared_name = field_name.prepare(builder);let prepared_membership = field_membership.prepare(builder, &self::MembershipMode::Explicit);let prepared_settings = field_settings.prepare(builder);let prepared_last_sequence = field_last_sequence.prepare(builder, &0);let prepared_read_through = field_read_through.prepare(builder, &0);let prepared_unread_attention = field_unread_attention.prepare(builder, &false);let prepared_direct = field_direct.prepare(builder, &false);let prepared_role_thread = field_role_thread.prepare(builder);let prepared_unread_attention_count = field_unread_attention_count.prepare(builder, &0);
+    ) -> ::planus::Offset<Self> {let prepared_id = field_id.prepare(builder);let prepared_workspace_id = field_workspace_id.prepare(builder);let prepared_name = field_name.prepare(builder);let prepared_membership = field_membership.prepare(builder, &self::MembershipMode::Explicit);let prepared_settings = field_settings.prepare(builder);let prepared_last_sequence = field_last_sequence.prepare(builder, &0);let prepared_read_through = field_read_through.prepare(builder, &0);let prepared_unread_attention = field_unread_attention.prepare(builder, &false);let prepared_direct = field_direct.prepare(builder, &false);let prepared_role_thread = field_role_thread.prepare(builder);let prepared_unread_attention_count = field_unread_attention_count.prepare(builder, &0);let prepared_open_questions = field_open_questions.prepare(builder);let prepared_question_change = field_question_change.prepare(builder, &0);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<26> = ::core::default::Default::default();
-        if prepared_last_sequence.is_some() {table_writer.write_entry::<u64>(5);}if prepared_read_through.is_some() {table_writer.write_entry::<u64>(6);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<str>>(2);table_writer.write_entry::<::planus::Offset<self::ChannelSettings>>(4);if prepared_role_thread.is_some() {table_writer.write_entry::<::planus::Offset<self::RoleThread>>(9);}if prepared_unread_attention_count.is_some() {table_writer.write_entry::<u32>(10);}if prepared_membership.is_some() {table_writer.write_entry::<self::MembershipMode>(3);}if prepared_unread_attention.is_some() {table_writer.write_entry::<bool>(7);}if prepared_direct.is_some() {table_writer.write_entry::<bool>(8);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<30> = ::core::default::Default::default();
+        if prepared_last_sequence.is_some() {table_writer.write_entry::<u64>(5);}if prepared_read_through.is_some() {table_writer.write_entry::<u64>(6);}if prepared_question_change.is_some() {table_writer.write_entry::<u64>(12);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<str>>(2);table_writer.write_entry::<::planus::Offset<self::ChannelSettings>>(4);if prepared_role_thread.is_some() {table_writer.write_entry::<::planus::Offset<self::RoleThread>>(9);}if prepared_unread_attention_count.is_some() {table_writer.write_entry::<u32>(10);}if prepared_open_questions.is_some() {table_writer.write_entry::<::planus::Offset<self::OpenQuestions>>(11);}if prepared_membership.is_some() {table_writer.write_entry::<self::MembershipMode>(3);}if prepared_unread_attention.is_some() {table_writer.write_entry::<bool>(7);}if prepared_direct.is_some() {table_writer.write_entry::<bool>(8);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_last_sequence) = prepared_last_sequence {object_writer.write::<_, _, 8>(&prepared_last_sequence);}if let ::core::option::Option::Some(prepared_read_through) = prepared_read_through {object_writer.write::<_, _, 8>(&prepared_read_through);}object_writer.write::<_, _, 4>(&prepared_id);object_writer.write::<_, _, 4>(&prepared_workspace_id);object_writer.write::<_, _, 4>(&prepared_name);object_writer.write::<_, _, 4>(&prepared_settings);if let ::core::option::Option::Some(prepared_role_thread) = prepared_role_thread {object_writer.write::<_, _, 4>(&prepared_role_thread);}if let ::core::option::Option::Some(prepared_unread_attention_count) = prepared_unread_attention_count {object_writer.write::<_, _, 4>(&prepared_unread_attention_count);}if let ::core::option::Option::Some(prepared_membership) = prepared_membership {object_writer.write::<_, _, 1>(&prepared_membership);}if let ::core::option::Option::Some(prepared_unread_attention) = prepared_unread_attention {object_writer.write::<_, _, 1>(&prepared_unread_attention);}if let ::core::option::Option::Some(prepared_direct) = prepared_direct {object_writer.write::<_, _, 1>(&prepared_direct);}
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_last_sequence) = prepared_last_sequence {object_writer.write::<_, _, 8>(&prepared_last_sequence);}if let ::core::option::Option::Some(prepared_read_through) = prepared_read_through {object_writer.write::<_, _, 8>(&prepared_read_through);}if let ::core::option::Option::Some(prepared_question_change) = prepared_question_change {object_writer.write::<_, _, 8>(&prepared_question_change);}object_writer.write::<_, _, 4>(&prepared_id);object_writer.write::<_, _, 4>(&prepared_workspace_id);object_writer.write::<_, _, 4>(&prepared_name);object_writer.write::<_, _, 4>(&prepared_settings);if let ::core::option::Option::Some(prepared_role_thread) = prepared_role_thread {object_writer.write::<_, _, 4>(&prepared_role_thread);}if let ::core::option::Option::Some(prepared_unread_attention_count) = prepared_unread_attention_count {object_writer.write::<_, _, 4>(&prepared_unread_attention_count);}if let ::core::option::Option::Some(prepared_open_questions) = prepared_open_questions {object_writer.write::<_, _, 4>(&prepared_open_questions);}if let ::core::option::Option::Some(prepared_membership) = prepared_membership {object_writer.write::<_, _, 1>(&prepared_membership);}if let ::core::option::Option::Some(prepared_unread_attention) = prepared_unread_attention {object_writer.write::<_, _, 1>(&prepared_unread_attention);}if let ::core::option::Option::Some(prepared_direct) = prepared_direct {object_writer.write::<_, _, 1>(&prepared_direct);}
                 
             });
         }builder.current_offset()
@@ -129645,6 +134753,14 @@ impl ::planus::WriteAsOffset<ChannelSummary> for ChannelSummary {
         
             
             self.unread_attention_count,
+            
+        
+            
+            &self.open_questions,
+            
+        
+            
+            self.question_change,
             
         
         )
@@ -130741,6 +135857,370 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+> ChannelSummaryBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+    )
+>
+{
+    /// Setter for the [`open_questions` field](ChannelSummary#structfield.open_questions).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn open_questions<T11>(self, value: T11) -> ChannelSummaryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+        T11,
+    
+    )>
+    where T11: ::planus::WriteAsOptional<::planus::Offset<self::OpenQuestions>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+                v10,
+            
+        ) = self.0;ChannelSummaryBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+                v10,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`open_questions` field](ChannelSummary#structfield.open_questions) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn open_questions_as_null(self) -> ChannelSummaryBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+            T6,
+        
+            T7,
+        
+            T8,
+        
+            T9,
+        
+            T10,
+        
+        (),
+    )>
+    {
+        self.open_questions(())
+    }
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+        T11,
+    
+> ChannelSummaryBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+        T11,
+    
+    )
+>
+{
+    /// Setter for the [`question_change` field](ChannelSummary#structfield.question_change).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_change<T12>(self, value: T12) -> ChannelSummaryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+        T11,
+    
+        T12,
+    
+    )>
+    where T12: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+                v10,
+            
+                v11,
+            
+        ) = self.0;ChannelSummaryBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+                v10,
+            
+                v11,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`question_change` field](ChannelSummary#structfield.question_change) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_change_as_default(self) -> ChannelSummaryBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+            T6,
+        
+            T7,
+        
+            T8,
+        
+            T9,
+        
+            T10,
+        
+            T11,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.question_change(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
 
 
 impl<
@@ -130767,6 +136247,10 @@ impl<
     
         T10,
     
+        T11,
+    
+        T12,
+    
 > ChannelSummaryBuilder<(
     
         T0,
@@ -130790,6 +136274,10 @@ impl<
         T9,
     
         T10,
+    
+        T11,
+    
+        T12,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelSummary].
@@ -130825,6 +136313,10 @@ impl<
     
         T10: ::planus::WriteAsDefault<u32, u32>,
     
+        T11: ::planus::WriteAsOptional<::planus::Offset<self::OpenQuestions>>,
+    
+        T12: ::planus::WriteAsDefault<u64, u64>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelSummary>> for ChannelSummaryBuilder<(
     
         T0,
@@ -130848,6 +136340,10 @@ impl<
         T9,
     
         T10,
+    
+        T11,
+    
+        T12,
     
 )> {
     type Prepared = ::planus::Offset<ChannelSummary>;
@@ -130882,6 +136378,10 @@ impl<
     
         T10: ::planus::WriteAsDefault<u32, u32>,
     
+        T11: ::planus::WriteAsOptional<::planus::Offset<self::OpenQuestions>>,
+    
+        T12: ::planus::WriteAsDefault<u64, u64>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelSummary>> for ChannelSummaryBuilder<(
     
         T0,
@@ -130905,6 +136405,10 @@ impl<
         T9,
     
         T10,
+    
+        T11,
+    
+        T12,
     
 )> {
     type Prepared = ::planus::Offset<ChannelSummary>;
@@ -130939,6 +136443,10 @@ impl<
     
         T10: ::planus::WriteAsDefault<u32, u32>,
     
+        T11: ::planus::WriteAsOptional<::planus::Offset<self::OpenQuestions>>,
+    
+        T12: ::planus::WriteAsDefault<u64, u64>,
+    
 > ::planus::WriteAsOffset<ChannelSummary> for ChannelSummaryBuilder<(
     
         T0,
@@ -130962,6 +136470,10 @@ impl<
         T9,
     
         T10,
+    
+        T11,
+    
+        T12,
     
 )> {
     #[inline]
@@ -130991,6 +136503,10 @@ impl<
             
                 v10,
             
+                v11,
+            
+                v12,
+            
         ) = &self.0;ChannelSummary::create(
             builder,
             
@@ -131015,6 +136531,10 @@ impl<
                 v9,
             
                 v10,
+            
+                v11,
+            
+                v12,
             
         )
     }
@@ -131172,6 +136692,32 @@ impl<'a> ChannelSummaryRef<'a> {
             
         }
     
+        /// Getter for the [`open_questions` field](ChannelSummary#structfield.open_questions).
+        #[inline]
+        pub fn open_questions(&self) -> ::planus::Result<::core::option::Option<self::OpenQuestionsRef<'a>>> {
+            
+            
+              
+              self.0.access(11, "ChannelSummary", "open_questions")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`question_change` field](ChannelSummary#structfield.question_change).
+        #[inline]
+        pub fn question_change(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(12, "ChannelSummary", "question_change")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelSummaryRef<'a> {
@@ -131179,7 +136725,9 @@ impl<'a> ::core::fmt::Debug for ChannelSummaryRef<'a> {
         let mut f = f.debug_struct("ChannelSummaryRef");
         f.field("id", &self.id());f.field("workspace_id", &self.workspace_id());f.field("name", &self.name());f.field("membership", &self.membership());f.field("settings", &self.settings());f.field("last_sequence", &self.last_sequence());f.field("read_through", &self.read_through());f.field("unread_attention", &self.unread_attention());f.field("direct", &self.direct());if let ::core::option::Option::Some(field_role_thread) = self.role_thread().transpose() {
                 f.field("role_thread", &field_role_thread);
-            }f.field("unread_attention_count", &self.unread_attention_count());
+            }f.field("unread_attention_count", &self.unread_attention_count());if let ::core::option::Option::Some(field_open_questions) = self.open_questions().transpose() {
+                f.field("open_questions", &field_open_questions);
+            }f.field("question_change", &self.question_change());
         f.finish()
     }
 }
@@ -131198,7 +136746,13 @@ impl<'a> ::core::convert::TryFrom<ChannelSummaryRef<'a>> for ChannelSummary {
                                 } else {
                                     ::core::option::Option::None
                                 }
-                            ,unread_attention_count: ::core::convert::TryInto::try_into(value.unread_attention_count()?)?,
+                            ,unread_attention_count: ::core::convert::TryInto::try_into(value.unread_attention_count()?)?,open_questions: 
+                                if let ::core::option::Option::Some(open_questions) = value.open_questions()? {
+                                    ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(open_questions)?))
+                                } else {
+                                    ::core::option::Option::None
+                                }
+                            ,question_change: ::core::convert::TryInto::try_into(value.question_change()?)?,
         })
     }
 }
@@ -131268,7 +136822,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelSummaryRef<'a> {
 /// The table `ChannelEvent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelEvent` in the file `crates/bkpr-protocol/src/wire/native.fbs:1184`
+/// * Table `ChannelEvent` in the file `crates/bkpr-protocol/src/wire/native.fbs:1226`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -131770,7 +137324,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelEventRef<'a> {
 /// The table `ChannelMessageSummary` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMessageSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:1189`
+/// * Table `ChannelMessageSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:1231`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -134014,7 +139568,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageSummaryRef<'a> {
 /// The table `ChannelChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1204`
+/// * Table `ChannelChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1246`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -134024,7 +139578,9 @@ pub struct ChannelChange{
         /// The field `sequence` in the table `ChannelChange`
         pub sequence: u64,
         /// The field `kind` in the table `ChannelChange`
-        pub kind: self::ChannelChangeKind,}
+        pub kind: self::ChannelChangeKind,
+        /// The field `message_id` in the table `ChannelChange`
+        pub message_id: ::core::option::Option<::planus::alloc::string::String>,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -134033,6 +139589,7 @@ impl ::core::default::Default for ChannelChange {
         Self {
         sequence: 0,
         kind: self::ChannelChangeKind::Post,
+        message_id: ::core::default::Default::default(),
         
         }
     }
@@ -134051,14 +139608,15 @@ impl ChannelChange {
         builder: &mut ::planus::Builder,
         field_sequence: impl ::planus::WriteAsDefault<u64, u64>,
         field_kind: impl ::planus::WriteAsDefault<self::ChannelChangeKind, self::ChannelChangeKind>,
+        field_message_id: impl ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
         
-    ) -> ::planus::Offset<Self> {let prepared_sequence = field_sequence.prepare(builder, &0);let prepared_kind = field_kind.prepare(builder, &self::ChannelChangeKind::Post);
+    ) -> ::planus::Offset<Self> {let prepared_sequence = field_sequence.prepare(builder, &0);let prepared_kind = field_kind.prepare(builder, &self::ChannelChangeKind::Post);let prepared_message_id = field_message_id.prepare(builder);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
-        if prepared_sequence.is_some() {table_writer.write_entry::<u64>(0);}if prepared_kind.is_some() {table_writer.write_entry::<self::ChannelChangeKind>(1);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<10> = ::core::default::Default::default();
+        if prepared_sequence.is_some() {table_writer.write_entry::<u64>(0);}if prepared_message_id.is_some() {table_writer.write_entry::<::planus::Offset<str>>(2);}if prepared_kind.is_some() {table_writer.write_entry::<self::ChannelChangeKind>(1);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_sequence) = prepared_sequence {object_writer.write::<_, _, 8>(&prepared_sequence);}if let ::core::option::Option::Some(prepared_kind) = prepared_kind {object_writer.write::<_, _, 1>(&prepared_kind);}
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_sequence) = prepared_sequence {object_writer.write::<_, _, 8>(&prepared_sequence);}if let ::core::option::Option::Some(prepared_message_id) = prepared_message_id {object_writer.write::<_, _, 4>(&prepared_message_id);}if let ::core::option::Option::Some(prepared_kind) = prepared_kind {object_writer.write::<_, _, 1>(&prepared_kind);}
                 
             });
         }builder.current_offset()
@@ -134095,6 +139653,10 @@ impl ::planus::WriteAsOffset<ChannelChange> for ChannelChange {
         
             
             self.kind,
+            
+        
+            
+            &self.message_id,
             
         
         )
@@ -134205,6 +139767,74 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+> ChannelChangeBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`message_id` field](ChannelChange#structfield.message_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn message_id<T2>(self, value: T2) -> ChannelChangeBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;ChannelChangeBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`message_id` field](ChannelChange#structfield.message_id) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn message_id_as_null(self) -> ChannelChangeBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        (),
+    )>
+    {
+        self.message_id(())
+    }
+    
+}
+
 
 
 impl<
@@ -134213,11 +139843,15 @@ impl<
     
         T1,
     
+        T2,
+    
 > ChannelChangeBuilder<(
     
         T0,
     
         T1,
+    
+        T2,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelChange].
@@ -134235,11 +139869,15 @@ impl<
     
         T1: ::planus::WriteAsDefault<self::ChannelChangeKind, self::ChannelChangeKind>,
     
+        T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelChange>> for ChannelChangeBuilder<(
     
         T0,
     
         T1,
+    
+        T2,
     
 )> {
     type Prepared = ::planus::Offset<ChannelChange>;
@@ -134256,11 +139894,15 @@ impl<
     
         T1: ::planus::WriteAsDefault<self::ChannelChangeKind, self::ChannelChangeKind>,
     
+        T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelChange>> for ChannelChangeBuilder<(
     
         T0,
     
         T1,
+    
+        T2,
     
 )> {
     type Prepared = ::planus::Offset<ChannelChange>;
@@ -134277,11 +139919,15 @@ impl<
     
         T1: ::planus::WriteAsDefault<self::ChannelChangeKind, self::ChannelChangeKind>,
     
+        T2: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
 > ::planus::WriteAsOffset<ChannelChange> for ChannelChangeBuilder<(
     
         T0,
     
         T1,
+    
+        T2,
     
 )> {
     #[inline]
@@ -134293,12 +139939,16 @@ impl<
             
                 v1,
             
+                v2,
+            
         ) = &self.0;ChannelChange::create(
             builder,
             
                 v0,
             
                 v1,
+            
+                v2,
             
         )
     }
@@ -134339,12 +139989,27 @@ impl<'a> ChannelChangeRef<'a> {
             
         }
     
+        /// Getter for the [`message_id` field](ChannelChange#structfield.message_id).
+        #[inline]
+        pub fn message_id(&self) -> ::planus::Result<::core::option::Option<&'a ::core::primitive::str>> {
+            
+            
+              
+              self.0.access(2, "ChannelChange", "message_id")
+              
+            
+            
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelChangeRef<'a> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut f = f.debug_struct("ChannelChangeRef");
-        f.field("sequence", &self.sequence());f.field("kind", &self.kind());
+        f.field("sequence", &self.sequence());f.field("kind", &self.kind());if let ::core::option::Option::Some(field_message_id) = self.message_id().transpose() {
+                f.field("message_id", &field_message_id);
+            }
         f.finish()
     }
 }
@@ -134357,7 +140022,9 @@ impl<'a> ::core::convert::TryFrom<ChannelChangeRef<'a>> for ChannelChange {
     fn try_from(value: ChannelChangeRef<'a>) -> ::planus::Result<Self> {
 
         ::core::result::Result::Ok(Self {
-            sequence: ::core::convert::TryInto::try_into(value.sequence()?)?,kind: ::core::convert::TryInto::try_into(value.kind()?)?,
+            sequence: ::core::convert::TryInto::try_into(value.sequence()?)?,kind: ::core::convert::TryInto::try_into(value.kind()?)?,message_id: 
+                                value.message_id()?.map(::core::convert::Into::into)
+                            ,
         })
     }
 }
@@ -134427,7 +140094,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelChangeRef<'a> {
 /// The table `AttachmentFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:1205`
+/// * Table `AttachmentFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:1247`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -135273,7 +140940,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentFileRef<'a> {
 /// The table `AttachmentDescriptor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:1213`
+/// * Table `AttachmentDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:1255`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -136047,10 +141714,3072 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentDescriptorRef<'a> {
 }
 
     
+/// The table `QuestionStateOpen` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionStateOpen` in the file `crates/bkpr-protocol/src/wire/native.fbs:1262`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionStateOpen{
+    }
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionStateOpen {
+    fn default() -> Self {
+        Self {
+        
+        }
+    }
+}
+
+
+impl QuestionStateOpen {
+    /// Creates a [QuestionStateOpenBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionStateOpenBuilder<()> {
+        QuestionStateOpenBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        
+    ) -> ::planus::Offset<Self> {
+
+        let table_writer: ::planus::table_writer::TableWriter::<4> = ::core::default::Default::default();
+        unsafe {
+            table_writer.finish(builder, |_table_writer| {});
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionStateOpen>> for QuestionStateOpen {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateOpen> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionStateOpen>> for QuestionStateOpen {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateOpen>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionStateOpen> for QuestionStateOpen {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateOpen> {
+        QuestionStateOpen::create(
+            builder,
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionStateOpen] type.
+///
+/// Can be created using the [QuestionStateOpen::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionStateOpenBuilder<State>(State);
+
+
+
+impl<
+    
+> QuestionStateOpenBuilder<(
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionStateOpen].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateOpen>
+        where Self: ::planus::WriteAsOffset<QuestionStateOpen>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAs<::planus::Offset<QuestionStateOpen>> for QuestionStateOpenBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateOpen>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateOpen> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionStateOpen>> for QuestionStateOpenBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateOpen>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateOpen>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOffset<QuestionStateOpen> for QuestionStateOpenBuilder<(
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateOpen> {
+        QuestionStateOpen::create(
+            builder,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionStateOpen].
+#[derive(Copy, Clone)]
+pub struct QuestionStateOpenRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionStateOpenRef<'a> {
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionStateOpenRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionStateOpenRef");
+        
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionStateOpenRef<'a>> for QuestionStateOpen {
+    type Error = ::planus::Error;
+
+
+    fn try_from(_value: QuestionStateOpenRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionStateOpenRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionStateOpenRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateOpenRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionStateOpen>> for QuestionStateOpen {
+    type Value = ::planus::Offset<QuestionStateOpen>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionStateOpen>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionStateOpenRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateOpenRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `QuestionStateAnswered` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionStateAnswered` in the file `crates/bkpr-protocol/src/wire/native.fbs:1263`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionStateAnswered{
+    
+        /// The field `answer_id` in the table `QuestionStateAnswered`
+        pub answer_id: ::planus::alloc::string::String,
+        /// The field `at_ms` in the table `QuestionStateAnswered`
+        pub at_ms: u64,
+        /// The field `answers` in the table `QuestionStateAnswered`
+        pub answers: ::planus::alloc::vec::Vec<self::QuestionAnswer>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionStateAnswered {
+    fn default() -> Self {
+        Self {
+        answer_id: ::core::default::Default::default(),
+        at_ms: 0,
+        answers: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl QuestionStateAnswered {
+    /// Creates a [QuestionStateAnsweredBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionStateAnsweredBuilder<()> {
+        QuestionStateAnsweredBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_answer_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_at_ms: impl ::planus::WriteAsDefault<u64, u64>,
+        field_answers: impl ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_answer_id = field_answer_id.prepare(builder);let prepared_at_ms = field_at_ms.prepare(builder, &0);let prepared_answers = field_answers.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<10> = ::core::default::Default::default();
+        if prepared_at_ms.is_some() {table_writer.write_entry::<u64>(1);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>(2);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_at_ms) = prepared_at_ms {object_writer.write::<_, _, 8>(&prepared_at_ms);}object_writer.write::<_, _, 4>(&prepared_answer_id);object_writer.write::<_, _, 4>(&prepared_answers);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionStateAnswered>> for QuestionStateAnswered {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateAnswered> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionStateAnswered>> for QuestionStateAnswered {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateAnswered>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionStateAnswered> for QuestionStateAnswered {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateAnswered> {
+        QuestionStateAnswered::create(
+            builder,
+        
+            
+            &self.answer_id,
+            
+        
+            
+            self.at_ms,
+            
+        
+            
+            &self.answers,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionStateAnswered] type.
+///
+/// Can be created using the [QuestionStateAnswered::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionStateAnsweredBuilder<State>(State);
+
+impl<
+    
+> QuestionStateAnsweredBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`answer_id` field](QuestionStateAnswered#structfield.answer_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn answer_id<T0>(self, value: T0) -> QuestionStateAnsweredBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        QuestionStateAnsweredBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> QuestionStateAnsweredBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`at_ms` field](QuestionStateAnswered#structfield.at_ms).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn at_ms<T1>(self, value: T1) -> QuestionStateAnsweredBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;QuestionStateAnsweredBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`at_ms` field](QuestionStateAnswered#structfield.at_ms) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn at_ms_as_default(self) -> QuestionStateAnsweredBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.at_ms(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> QuestionStateAnsweredBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`answers` field](QuestionStateAnswered#structfield.answers).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn answers<T2>(self, value: T2) -> QuestionStateAnsweredBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;QuestionStateAnsweredBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> QuestionStateAnsweredBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionStateAnswered].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateAnswered>
+        where Self: ::planus::WriteAsOffset<QuestionStateAnswered>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionStateAnswered>> for QuestionStateAnsweredBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateAnswered>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateAnswered> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionStateAnswered>> for QuestionStateAnsweredBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateAnswered>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateAnswered>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAsOffset<QuestionStateAnswered> for QuestionStateAnsweredBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateAnswered> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = &self.0;QuestionStateAnswered::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionStateAnswered].
+#[derive(Copy, Clone)]
+pub struct QuestionStateAnsweredRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionStateAnsweredRef<'a> {
+    
+        /// Getter for the [`answer_id` field](QuestionStateAnswered#structfield.answer_id).
+        #[inline]
+        pub fn answer_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "QuestionStateAnswered", "answer_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`at_ms` field](QuestionStateAnswered#structfield.at_ms).
+        #[inline]
+        pub fn at_ms(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "QuestionStateAnswered", "at_ms")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`answers` field](QuestionStateAnswered#structfield.answers).
+        #[inline]
+        pub fn answers(&self) -> ::planus::Result<::planus::Vector<'a, ::planus::Result<self::QuestionAnswerRef<'a>>>> {
+            
+            
+              
+              self.0.access_required(2, "QuestionStateAnswered", "answers")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionStateAnsweredRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionStateAnsweredRef");
+        f.field("answer_id", &self.answer_id());f.field("at_ms", &self.at_ms());f.field("answers", &self.answers());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionStateAnsweredRef<'a>> for QuestionStateAnswered {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionStateAnsweredRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            answer_id: ::core::convert::Into::into(value.answer_id()?),at_ms: ::core::convert::TryInto::try_into(value.at_ms()?)?,answers: value.answers()?.to_vec_result()?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionStateAnsweredRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionStateAnsweredRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateAnsweredRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionStateAnswered>> for QuestionStateAnswered {
+    type Value = ::planus::Offset<QuestionStateAnswered>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionStateAnswered>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionStateAnsweredRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateAnsweredRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `QuestionStateDismissed` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionStateDismissed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1268`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionStateDismissed{
+    
+        /// The field `at_ms` in the table `QuestionStateDismissed`
+        pub at_ms: u64,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionStateDismissed {
+    fn default() -> Self {
+        Self {
+        at_ms: 0,
+        
+        }
+    }
+}
+
+
+impl QuestionStateDismissed {
+    /// Creates a [QuestionStateDismissedBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionStateDismissedBuilder<()> {
+        QuestionStateDismissedBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_at_ms: impl ::planus::WriteAsDefault<u64, u64>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_at_ms = field_at_ms.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        if prepared_at_ms.is_some() {table_writer.write_entry::<u64>(0);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_at_ms) = prepared_at_ms {object_writer.write::<_, _, 8>(&prepared_at_ms);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionStateDismissed>> for QuestionStateDismissed {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateDismissed> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionStateDismissed>> for QuestionStateDismissed {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateDismissed>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionStateDismissed> for QuestionStateDismissed {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateDismissed> {
+        QuestionStateDismissed::create(
+            builder,
+        
+            
+            self.at_ms,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionStateDismissed] type.
+///
+/// Can be created using the [QuestionStateDismissed::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionStateDismissedBuilder<State>(State);
+
+impl<
+    
+> QuestionStateDismissedBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`at_ms` field](QuestionStateDismissed#structfield.at_ms).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn at_ms<T0>(self, value: T0) -> QuestionStateDismissedBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        QuestionStateDismissedBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`at_ms` field](QuestionStateDismissed#structfield.at_ms) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn at_ms_as_default(self) -> QuestionStateDismissedBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.at_ms(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> QuestionStateDismissedBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionStateDismissed].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateDismissed>
+        where Self: ::planus::WriteAsOffset<QuestionStateDismissed>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionStateDismissed>> for QuestionStateDismissedBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateDismissed>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateDismissed> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionStateDismissed>> for QuestionStateDismissedBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateDismissed>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateDismissed>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOffset<QuestionStateDismissed> for QuestionStateDismissedBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateDismissed> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;QuestionStateDismissed::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionStateDismissed].
+#[derive(Copy, Clone)]
+pub struct QuestionStateDismissedRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionStateDismissedRef<'a> {
+    
+        /// Getter for the [`at_ms` field](QuestionStateDismissed#structfield.at_ms).
+        #[inline]
+        pub fn at_ms(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "QuestionStateDismissed", "at_ms")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionStateDismissedRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionStateDismissedRef");
+        f.field("at_ms", &self.at_ms());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionStateDismissedRef<'a>> for QuestionStateDismissed {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionStateDismissedRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            at_ms: ::core::convert::TryInto::try_into(value.at_ms()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionStateDismissedRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionStateDismissedRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateDismissedRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionStateDismissed>> for QuestionStateDismissed {
+    type Value = ::planus::Offset<QuestionStateDismissed>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionStateDismissed>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionStateDismissedRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateDismissedRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `QuestionStateWithdrawn` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionStateWithdrawn` in the file `crates/bkpr-protocol/src/wire/native.fbs:1269`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionStateWithdrawn{
+    
+        /// The field `at_ms` in the table `QuestionStateWithdrawn`
+        pub at_ms: u64,
+        /// The field `reason` in the table `QuestionStateWithdrawn`
+        pub reason: ::core::option::Option<::planus::alloc::string::String>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for QuestionStateWithdrawn {
+    fn default() -> Self {
+        Self {
+        at_ms: 0,
+        reason: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl QuestionStateWithdrawn {
+    /// Creates a [QuestionStateWithdrawnBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionStateWithdrawnBuilder<()> {
+        QuestionStateWithdrawnBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_at_ms: impl ::planus::WriteAsDefault<u64, u64>,
+        field_reason: impl ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_at_ms = field_at_ms.prepare(builder, &0);let prepared_reason = field_reason.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
+        if prepared_at_ms.is_some() {table_writer.write_entry::<u64>(0);}if prepared_reason.is_some() {table_writer.write_entry::<::planus::Offset<str>>(1);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_at_ms) = prepared_at_ms {object_writer.write::<_, _, 8>(&prepared_at_ms);}if let ::core::option::Option::Some(prepared_reason) = prepared_reason {object_writer.write::<_, _, 4>(&prepared_reason);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionStateWithdrawn>> for QuestionStateWithdrawn {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateWithdrawn> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionStateWithdrawn>> for QuestionStateWithdrawn {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateWithdrawn>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionStateWithdrawn> for QuestionStateWithdrawn {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateWithdrawn> {
+        QuestionStateWithdrawn::create(
+            builder,
+        
+            
+            self.at_ms,
+            
+        
+            
+            &self.reason,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionStateWithdrawn] type.
+///
+/// Can be created using the [QuestionStateWithdrawn::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionStateWithdrawnBuilder<State>(State);
+
+impl<
+    
+> QuestionStateWithdrawnBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`at_ms` field](QuestionStateWithdrawn#structfield.at_ms).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn at_ms<T0>(self, value: T0) -> QuestionStateWithdrawnBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        QuestionStateWithdrawnBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`at_ms` field](QuestionStateWithdrawn#structfield.at_ms) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn at_ms_as_default(self) -> QuestionStateWithdrawnBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.at_ms(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> QuestionStateWithdrawnBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`reason` field](QuestionStateWithdrawn#structfield.reason).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn reason<T1>(self, value: T1) -> QuestionStateWithdrawnBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;QuestionStateWithdrawnBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`reason` field](QuestionStateWithdrawn#structfield.reason) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn reason_as_null(self) -> QuestionStateWithdrawnBuilder<(
+        
+            T0,
+        
+        (),
+    )>
+    {
+        self.reason(())
+    }
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> QuestionStateWithdrawnBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionStateWithdrawn].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateWithdrawn>
+        where Self: ::planus::WriteAsOffset<QuestionStateWithdrawn>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionStateWithdrawn>> for QuestionStateWithdrawnBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateWithdrawn>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateWithdrawn> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionStateWithdrawn>> for QuestionStateWithdrawnBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionStateWithdrawn>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionStateWithdrawn>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsOptional<::planus::Offset<::core::primitive::str>>,
+    
+> ::planus::WriteAsOffset<QuestionStateWithdrawn> for QuestionStateWithdrawnBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionStateWithdrawn> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = &self.0;QuestionStateWithdrawn::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionStateWithdrawn].
+#[derive(Copy, Clone)]
+pub struct QuestionStateWithdrawnRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionStateWithdrawnRef<'a> {
+    
+        /// Getter for the [`at_ms` field](QuestionStateWithdrawn#structfield.at_ms).
+        #[inline]
+        pub fn at_ms(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "QuestionStateWithdrawn", "at_ms")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`reason` field](QuestionStateWithdrawn#structfield.reason).
+        #[inline]
+        pub fn reason(&self) -> ::planus::Result<::core::option::Option<&'a ::core::primitive::str>> {
+            
+            
+              
+              self.0.access(1, "QuestionStateWithdrawn", "reason")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionStateWithdrawnRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionStateWithdrawnRef");
+        f.field("at_ms", &self.at_ms());if let ::core::option::Option::Some(field_reason) = self.reason().transpose() {
+                f.field("reason", &field_reason);
+            }
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionStateWithdrawnRef<'a>> for QuestionStateWithdrawn {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionStateWithdrawnRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            at_ms: ::core::convert::TryInto::try_into(value.at_ms()?)?,reason: 
+                                value.reason()?.map(::core::convert::Into::into)
+                            ,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionStateWithdrawnRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionStateWithdrawnRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateWithdrawnRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionStateWithdrawn>> for QuestionStateWithdrawn {
+    type Value = ::planus::Offset<QuestionStateWithdrawn>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionStateWithdrawn>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionStateWithdrawnRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionStateWithdrawnRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The union `QuestionState` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Union `QuestionState` in the file `crates/bkpr-protocol/src/wire/native.fbs:1270`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize)]
+pub enum QuestionState{
+    
+        /// The variant of type `QuestionStateOpen` in the union `QuestionState`
+        QuestionStateOpen(::planus::alloc::boxed::Box<self::QuestionStateOpen>),
+    
+        /// The variant of type `QuestionStateAnswered` in the union `QuestionState`
+        QuestionStateAnswered(::planus::alloc::boxed::Box<self::QuestionStateAnswered>),
+    
+        /// The variant of type `QuestionStateDismissed` in the union `QuestionState`
+        QuestionStateDismissed(::planus::alloc::boxed::Box<self::QuestionStateDismissed>),
+    
+        /// The variant of type `QuestionStateWithdrawn` in the union `QuestionState`
+        QuestionStateWithdrawn(::planus::alloc::boxed::Box<self::QuestionStateWithdrawn>),
+    
+}
+
+
+impl QuestionState {
+    /// Creates a [QuestionStateBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionStateBuilder<::planus::Uninitialized> {
+        QuestionStateBuilder(::planus::Uninitialized)
+    }
+
+    #[inline]
+    pub fn create_question_state_open(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::QuestionStateOpen>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(1, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_question_state_answered(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::QuestionStateAnswered>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(2, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_question_state_dismissed(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::QuestionStateDismissed>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(3, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_question_state_withdrawn(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::QuestionStateWithdrawn>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(4, value.prepare(builder).downcast())
+    }
+
+    
+}
+
+
+
+impl ::planus::WriteAsUnion<QuestionState> for QuestionState {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Self> {
+        match self {
+            Self::QuestionStateOpen(value) => Self::create_question_state_open(builder, value),
+            Self::QuestionStateAnswered(value) => Self::create_question_state_answered(builder, value),
+            Self::QuestionStateDismissed(value) => Self::create_question_state_dismissed(builder, value),
+            Self::QuestionStateWithdrawn(value) => Self::create_question_state_withdrawn(builder, value),
+            
+        }
+    }
+}
+
+
+impl ::planus::WriteAsOptionalUnion<QuestionState> for QuestionState {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Self>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionState] type.
+///
+/// Can be created using the [QuestionState::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionStateBuilder<T>(T);
+
+impl QuestionStateBuilder<::planus::Uninitialized> {
+    /// Creates an instance of the [`QuestionStateOpen` variant](QuestionState#variant.QuestionStateOpen).
+    #[inline]
+    pub fn question_state_open<T>(
+        self,
+        value: T,
+    ) -> QuestionStateBuilder<::planus::Initialized<1, T>>
+        where T: ::planus::WriteAsOffset<self::QuestionStateOpen> {
+        QuestionStateBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`QuestionStateAnswered` variant](QuestionState#variant.QuestionStateAnswered).
+    #[inline]
+    pub fn question_state_answered<T>(
+        self,
+        value: T,
+    ) -> QuestionStateBuilder<::planus::Initialized<2, T>>
+        where T: ::planus::WriteAsOffset<self::QuestionStateAnswered> {
+        QuestionStateBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`QuestionStateDismissed` variant](QuestionState#variant.QuestionStateDismissed).
+    #[inline]
+    pub fn question_state_dismissed<T>(
+        self,
+        value: T,
+    ) -> QuestionStateBuilder<::planus::Initialized<3, T>>
+        where T: ::planus::WriteAsOffset<self::QuestionStateDismissed> {
+        QuestionStateBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`QuestionStateWithdrawn` variant](QuestionState#variant.QuestionStateWithdrawn).
+    #[inline]
+    pub fn question_state_withdrawn<T>(
+        self,
+        value: T,
+    ) -> QuestionStateBuilder<::planus::Initialized<4, T>>
+        where T: ::planus::WriteAsOffset<self::QuestionStateWithdrawn> {
+        QuestionStateBuilder(::planus::Initialized(value))
+    }
+
+    
+}
+
+impl<const N: u8, T> QuestionStateBuilder<::planus::Initialized<N, T>> {
+    /// Finish writing the builder to get an [UnionOffset](::planus::UnionOffset) to a serialized [QuestionState].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionState>
+        where Self: ::planus::WriteAsUnion<QuestionState>
+    {
+        ::planus::WriteAsUnion::prepare(&self, builder)
+    }
+}
+
+impl<T> ::planus::WriteAsUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateOpen>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionState> {
+        ::planus::UnionOffset::new(1, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateOpen>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<QuestionState>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateAnswered>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionState> {
+        ::planus::UnionOffset::new(2, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateAnswered>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<QuestionState>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateDismissed>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionState> {
+        ::planus::UnionOffset::new(3, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateDismissed>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<QuestionState>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<4, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateWithdrawn>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<QuestionState> {
+        ::planus::UnionOffset::new(4, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<QuestionState> for QuestionStateBuilder<::planus::Initialized<4, T>>
+    where T: ::planus::WriteAsOffset<self::QuestionStateWithdrawn>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<QuestionState>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+
+/// Reference to a deserialized [QuestionState].
+#[derive(Copy, Clone, Debug)]
+pub enum QuestionStateRef<'a>{
+    QuestionStateOpen(self::QuestionStateOpenRef<'a>),
+    QuestionStateAnswered(self::QuestionStateAnsweredRef<'a>),
+    QuestionStateDismissed(self::QuestionStateDismissedRef<'a>),
+    QuestionStateWithdrawn(self::QuestionStateWithdrawnRef<'a>),
+    
+}
+
+
+impl<'a> ::core::convert::TryFrom<QuestionStateRef<'a>> for QuestionState {
+    type Error = ::planus::Error;
+
+    fn try_from(value: QuestionStateRef<'a>) -> ::planus::Result<Self> {
+        ::core::result::Result::Ok(match value {
+            
+                QuestionStateRef::QuestionStateOpen(value) => Self::QuestionStateOpen(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                QuestionStateRef::QuestionStateAnswered(value) => Self::QuestionStateAnswered(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                QuestionStateRef::QuestionStateDismissed(value) => Self::QuestionStateDismissed(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                QuestionStateRef::QuestionStateWithdrawn(value) => Self::QuestionStateWithdrawn(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+        })
+    }
+}
+
+
+
+impl<'a> ::planus::TableReadUnion<'a> for QuestionStateRef<'a> {
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        match tag {
+            1 => ::core::result::Result::Ok(Self::QuestionStateOpen(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::QuestionStateAnswered(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::QuestionStateDismissed(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::QuestionStateWithdrawn(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+        }
+    }
+}
+
+
+
+impl<'a> ::planus::VectorReadUnion<'a> for QuestionStateRef<'a> {
+    const VECTOR_NAME: &'static str = "[QuestionStateRef]";
+}
+
+
+    
+/// The table `QuestionForm` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `QuestionForm` in the file `crates/bkpr-protocol/src/wire/native.fbs:1271`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct QuestionForm{
+    
+        /// The field `questions` in the table `QuestionForm`
+        pub questions: ::planus::alloc::vec::Vec<self::Question>,
+        /// The field `fallback_start` in the table `QuestionForm`
+        pub fallback_start: u32,
+        /// The field `state` in the table `QuestionForm`
+        pub state: self::QuestionState,
+        /// The field `revision` in the table `QuestionForm`
+        pub revision: u64,
+        /// The field `author_departed` in the table `QuestionForm`
+        pub author_departed: bool,}
+
+
+
+impl QuestionForm {
+    /// Creates a [QuestionFormBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> QuestionFormBuilder<()> {
+        QuestionFormBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_questions: impl ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::Question>]>>,
+        field_fallback_start: impl ::planus::WriteAsDefault<u32, u32>,
+        field_state: impl ::planus::WriteAsUnion<self::QuestionState>,
+        field_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        field_author_departed: impl ::planus::WriteAsDefault<bool, bool>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_questions = field_questions.prepare(builder);let prepared_fallback_start = field_fallback_start.prepare(builder, &0);let prepared_state = field_state.prepare(builder);let prepared_revision = field_revision.prepare(builder, &0);let prepared_author_departed = field_author_departed.prepare(builder, &false);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<16> = ::core::default::Default::default();
+        if prepared_revision.is_some() {table_writer.write_entry::<u64>(4);}table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::Question>]>>(0);if prepared_fallback_start.is_some() {table_writer.write_entry::<u32>(1);}table_writer.write_entry::<::planus::Offset<self::QuestionState>>(3);table_writer.write_entry::<u8>(2);if prepared_author_departed.is_some() {table_writer.write_entry::<bool>(5);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_revision) = prepared_revision {object_writer.write::<_, _, 8>(&prepared_revision);}object_writer.write::<_, _, 4>(&prepared_questions);if let ::core::option::Option::Some(prepared_fallback_start) = prepared_fallback_start {object_writer.write::<_, _, 4>(&prepared_fallback_start);}object_writer.write::<_, _, 4>(&prepared_state.offset());object_writer.write::<_, _, 1>(&prepared_state.tag());if let ::core::option::Option::Some(prepared_author_departed) = prepared_author_departed {object_writer.write::<_, _, 1>(&prepared_author_departed);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<QuestionForm>> for QuestionForm {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionForm> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<QuestionForm>> for QuestionForm {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionForm>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<QuestionForm> for QuestionForm {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionForm> {
+        QuestionForm::create(
+            builder,
+        
+            
+            &self.questions,
+            
+        
+            
+            self.fallback_start,
+            
+        
+            
+            &self.state,
+            
+        
+            
+            self.revision,
+            
+        
+            
+            self.author_departed,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [QuestionForm] type.
+///
+/// Can be created using the [QuestionForm::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct QuestionFormBuilder<State>(State);
+
+impl<
+    
+> QuestionFormBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`questions` field](QuestionForm#structfield.questions).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn questions<T0>(self, value: T0) -> QuestionFormBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::Question>]>>
+    {
+        QuestionFormBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> QuestionFormBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`fallback_start` field](QuestionForm#structfield.fallback_start).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn fallback_start<T1>(self, value: T1) -> QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<u32, u32>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;QuestionFormBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`fallback_start` field](QuestionForm#structfield.fallback_start) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn fallback_start_as_default(self) -> QuestionFormBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.fallback_start(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> QuestionFormBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`state` field](QuestionForm#structfield.state).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn state<T2>(self, value: T2) -> QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsUnion<self::QuestionState>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;QuestionFormBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> QuestionFormBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`revision` field](QuestionForm#structfield.revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision<T3>(self, value: T3) -> QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;QuestionFormBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`revision` field](QuestionForm#structfield.revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision_as_default(self) -> QuestionFormBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> QuestionFormBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )
+>
+{
+    /// Setter for the [`author_departed` field](QuestionForm#structfield.author_departed).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn author_departed<T4>(self, value: T4) -> QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )>
+    where T4: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = self.0;QuestionFormBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`author_departed` field](QuestionForm#structfield.author_departed) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn author_departed_as_default(self) -> QuestionFormBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.author_departed(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+> QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [QuestionForm].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionForm>
+        where Self: ::planus::WriteAsOffset<QuestionForm>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::Question>]>>,
+    
+        T1: ::planus::WriteAsDefault<u32, u32>,
+    
+        T2: ::planus::WriteAsUnion<self::QuestionState>,
+    
+        T3: ::planus::WriteAsDefault<u64, u64>,
+    
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAs<::planus::Offset<QuestionForm>> for QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionForm>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionForm> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::Question>]>>,
+    
+        T1: ::planus::WriteAsDefault<u32, u32>,
+    
+        T2: ::planus::WriteAsUnion<self::QuestionState>,
+    
+        T3: ::planus::WriteAsDefault<u64, u64>,
+    
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<QuestionForm>> for QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+)> {
+    type Prepared = ::planus::Offset<QuestionForm>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<QuestionForm>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::Question>]>>,
+    
+        T1: ::planus::WriteAsDefault<u32, u32>,
+    
+        T2: ::planus::WriteAsUnion<self::QuestionState>,
+    
+        T3: ::planus::WriteAsDefault<u64, u64>,
+    
+        T4: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOffset<QuestionForm> for QuestionFormBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<QuestionForm> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+        ) = &self.0;QuestionForm::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [QuestionForm].
+#[derive(Copy, Clone)]
+pub struct QuestionFormRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> QuestionFormRef<'a> {
+    
+        /// Getter for the [`questions` field](QuestionForm#structfield.questions).
+        #[inline]
+        pub fn questions(&self) -> ::planus::Result<::planus::Vector<'a, ::planus::Result<self::QuestionRef<'a>>>> {
+            
+            
+              
+              self.0.access_required(0, "QuestionForm", "questions")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`fallback_start` field](QuestionForm#structfield.fallback_start).
+        #[inline]
+        pub fn fallback_start(&self) -> ::planus::Result<u32> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "QuestionForm", "fallback_start")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`state` field](QuestionForm#structfield.state).
+        #[inline]
+        pub fn state(&self) -> ::planus::Result<self::QuestionStateRef<'a>> {
+            
+            
+              
+              self.0.access_union_required(2, "QuestionForm", "state")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`revision` field](QuestionForm#structfield.revision).
+        #[inline]
+        pub fn revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(4, "QuestionForm", "revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`author_departed` field](QuestionForm#structfield.author_departed).
+        #[inline]
+        pub fn author_departed(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(5, "QuestionForm", "author_departed")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for QuestionFormRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("QuestionFormRef");
+        f.field("questions", &self.questions());f.field("fallback_start", &self.fallback_start());f.field("state", &self.state());f.field("revision", &self.revision());f.field("author_departed", &self.author_departed());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<QuestionFormRef<'a>> for QuestionForm {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: QuestionFormRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            questions: value.questions()?.to_vec_result()?,fallback_start: ::core::convert::TryInto::try_into(value.fallback_start()?)?,state: ::core::convert::TryInto::try_into(value.state()?)?,revision: ::core::convert::TryInto::try_into(value.revision()?)?,author_departed: ::core::convert::TryInto::try_into(value.author_departed()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for QuestionFormRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for QuestionFormRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionFormRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<QuestionForm>> for QuestionForm {
+    type Value = ::planus::Offset<QuestionForm>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<QuestionForm>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for QuestionFormRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[QuestionFormRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `AnsweredQuestion` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `AnsweredQuestion` in the file `crates/bkpr-protocol/src/wire/native.fbs:1278`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct AnsweredQuestion{
+    
+        /// The field `question` in the table `AnsweredQuestion`
+        pub question: ::planus::alloc::string::String,
+        /// The field `question_sequence` in the table `AnsweredQuestion`
+        pub question_sequence: u64,
+        /// The field `asker` in the table `AnsweredQuestion`
+        pub asker: ::planus::alloc::boxed::Box<self::ChannelParticipant>,
+        /// The field `answers` in the table `AnsweredQuestion`
+        pub answers: ::planus::alloc::vec::Vec<self::QuestionAnswer>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for AnsweredQuestion {
+    fn default() -> Self {
+        Self {
+        question: ::core::default::Default::default(),
+        question_sequence: 0,
+        asker: ::core::default::Default::default(),
+        answers: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl AnsweredQuestion {
+    /// Creates a [AnsweredQuestionBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> AnsweredQuestionBuilder<()> {
+        AnsweredQuestionBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_question: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_question_sequence: impl ::planus::WriteAsDefault<u64, u64>,
+        field_asker: impl ::planus::WriteAs<::planus::Offset<self::ChannelParticipant>>,
+        field_answers: impl ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_question = field_question.prepare(builder);let prepared_question_sequence = field_question_sequence.prepare(builder, &0);let prepared_asker = field_asker.prepare(builder);let prepared_answers = field_answers.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<12> = ::core::default::Default::default();
+        if prepared_question_sequence.is_some() {table_writer.write_entry::<u64>(1);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<self::ChannelParticipant>>(2);table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>(3);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_question_sequence) = prepared_question_sequence {object_writer.write::<_, _, 8>(&prepared_question_sequence);}object_writer.write::<_, _, 4>(&prepared_question);object_writer.write::<_, _, 4>(&prepared_asker);object_writer.write::<_, _, 4>(&prepared_answers);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<AnsweredQuestion>> for AnsweredQuestion {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AnsweredQuestion> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<AnsweredQuestion>> for AnsweredQuestion {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<AnsweredQuestion>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<AnsweredQuestion> for AnsweredQuestion {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AnsweredQuestion> {
+        AnsweredQuestion::create(
+            builder,
+        
+            
+            &self.question,
+            
+        
+            
+            self.question_sequence,
+            
+        
+            
+            &self.asker,
+            
+        
+            
+            &self.answers,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [AnsweredQuestion] type.
+///
+/// Can be created using the [AnsweredQuestion::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct AnsweredQuestionBuilder<State>(State);
+
+impl<
+    
+> AnsweredQuestionBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`question` field](AnsweredQuestion#structfield.question).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question<T0>(self, value: T0) -> AnsweredQuestionBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        AnsweredQuestionBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> AnsweredQuestionBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`question_sequence` field](AnsweredQuestion#structfield.question_sequence).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_sequence<T1>(self, value: T1) -> AnsweredQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;AnsweredQuestionBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`question_sequence` field](AnsweredQuestion#structfield.question_sequence) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_sequence_as_default(self) -> AnsweredQuestionBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.question_sequence(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> AnsweredQuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`asker` field](AnsweredQuestion#structfield.asker).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn asker<T2>(self, value: T2) -> AnsweredQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAs<::planus::Offset<self::ChannelParticipant>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;AnsweredQuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> AnsweredQuestionBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`answers` field](AnsweredQuestion#structfield.answers).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn answers<T3>(self, value: T3) -> AnsweredQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;AnsweredQuestionBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> AnsweredQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [AnsweredQuestion].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<AnsweredQuestion>
+        where Self: ::planus::WriteAsOffset<AnsweredQuestion>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<self::ChannelParticipant>>,
+    
+        T3: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAs<::planus::Offset<AnsweredQuestion>> for AnsweredQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<AnsweredQuestion>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AnsweredQuestion> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<self::ChannelParticipant>>,
+    
+        T3: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<AnsweredQuestion>> for AnsweredQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<AnsweredQuestion>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<AnsweredQuestion>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<self::ChannelParticipant>>,
+    
+        T3: ::planus::WriteAs<::planus::Offset<[::planus::Offset<self::QuestionAnswer>]>>,
+    
+> ::planus::WriteAsOffset<AnsweredQuestion> for AnsweredQuestionBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AnsweredQuestion> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = &self.0;AnsweredQuestion::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [AnsweredQuestion].
+#[derive(Copy, Clone)]
+pub struct AnsweredQuestionRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> AnsweredQuestionRef<'a> {
+    
+        /// Getter for the [`question` field](AnsweredQuestion#structfield.question).
+        #[inline]
+        pub fn question(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "AnsweredQuestion", "question")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`question_sequence` field](AnsweredQuestion#structfield.question_sequence).
+        #[inline]
+        pub fn question_sequence(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "AnsweredQuestion", "question_sequence")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`asker` field](AnsweredQuestion#structfield.asker).
+        #[inline]
+        pub fn asker(&self) -> ::planus::Result<self::ChannelParticipantRef<'a>> {
+            
+            
+              
+              self.0.access_required(2, "AnsweredQuestion", "asker")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`answers` field](AnsweredQuestion#structfield.answers).
+        #[inline]
+        pub fn answers(&self) -> ::planus::Result<::planus::Vector<'a, ::planus::Result<self::QuestionAnswerRef<'a>>>> {
+            
+            
+              
+              self.0.access_required(3, "AnsweredQuestion", "answers")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for AnsweredQuestionRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("AnsweredQuestionRef");
+        f.field("question", &self.question());f.field("question_sequence", &self.question_sequence());f.field("asker", &self.asker());f.field("answers", &self.answers());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<AnsweredQuestionRef<'a>> for AnsweredQuestion {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: AnsweredQuestionRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            question: ::core::convert::Into::into(value.question()?),question_sequence: ::core::convert::TryInto::try_into(value.question_sequence()?)?,asker: ::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(value.asker()?)?),answers: value.answers()?.to_vec_result()?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for AnsweredQuestionRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for AnsweredQuestionRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[AnsweredQuestionRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<AnsweredQuestion>> for AnsweredQuestion {
+    type Value = ::planus::Offset<AnsweredQuestion>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<AnsweredQuestion>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for AnsweredQuestionRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[AnsweredQuestionRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The table `ChannelMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1220`
+/// * Table `ChannelMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1284`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -136070,7 +144799,11 @@ pub struct ChannelMessage{
         /// The field `author_harness` in the table `ChannelMessage`
         pub author_harness: ::core::option::Option<self::HarnessKind>,
         /// The field `author_model` in the table `ChannelMessage`
-        pub author_model: ::core::option::Option<::planus::alloc::boxed::Box<self::HarnessModel>>,}
+        pub author_model: ::core::option::Option<::planus::alloc::boxed::Box<self::HarnessModel>>,
+        /// The field `question_form` in the table `ChannelMessage`
+        pub question_form: ::core::option::Option<::planus::alloc::boxed::Box<self::QuestionForm>>,
+        /// The field `question_answer` in the table `ChannelMessage`
+        pub question_answer: ::core::option::Option<::planus::alloc::boxed::Box<self::AnsweredQuestion>>,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -136084,6 +144817,8 @@ impl ::core::default::Default for ChannelMessage {
         attachment_spans: ::core::default::Default::default(),
         author_harness: ::core::default::Default::default(),
         author_model: ::core::default::Default::default(),
+        question_form: ::core::default::Default::default(),
+        question_answer: ::core::default::Default::default(),
         
         }
     }
@@ -136107,14 +144842,16 @@ impl ChannelMessage {
         field_attachment_spans: impl ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>,
         field_author_harness: impl ::planus::WriteAsOptional<self::HarnessKind>,
         field_author_model: impl ::planus::WriteAsOptional<::planus::Offset<self::HarnessModel>>,
+        field_question_form: impl ::planus::WriteAsOptional<::planus::Offset<self::QuestionForm>>,
+        field_question_answer: impl ::planus::WriteAsOptional<::planus::Offset<self::AnsweredQuestion>>,
         
-    ) -> ::planus::Offset<Self> {let prepared_message = field_message.prepare(builder);let prepared_text = field_text.prepare(builder);let prepared_attachments = field_attachments.prepare(builder);let prepared_current_delegation = field_current_delegation.prepare(builder);let prepared_attachment_spans = field_attachment_spans.prepare(builder);let prepared_author_harness = field_author_harness.prepare(builder);let prepared_author_model = field_author_model.prepare(builder);
+    ) -> ::planus::Offset<Self> {let prepared_message = field_message.prepare(builder);let prepared_text = field_text.prepare(builder);let prepared_attachments = field_attachments.prepare(builder);let prepared_current_delegation = field_current_delegation.prepare(builder);let prepared_attachment_spans = field_attachment_spans.prepare(builder);let prepared_author_harness = field_author_harness.prepare(builder);let prepared_author_model = field_author_model.prepare(builder);let prepared_question_form = field_question_form.prepare(builder);let prepared_question_answer = field_question_answer.prepare(builder);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<18> = ::core::default::Default::default();
-        table_writer.write_entry::<::planus::Offset<self::ChannelMessageSummary>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::AttachmentDescriptor>]>>(2);if prepared_current_delegation.is_some() {table_writer.write_entry::<::planus::Offset<str>>(3);}if prepared_attachment_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>(4);}if prepared_author_model.is_some() {table_writer.write_entry::<::planus::Offset<self::HarnessModel>>(6);}if prepared_author_harness.is_some() {table_writer.write_entry::<self::HarnessKind>(5);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<22> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<self::ChannelMessageSummary>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::AttachmentDescriptor>]>>(2);if prepared_current_delegation.is_some() {table_writer.write_entry::<::planus::Offset<str>>(3);}if prepared_attachment_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelAttachmentSpan>]>>(4);}if prepared_author_model.is_some() {table_writer.write_entry::<::planus::Offset<self::HarnessModel>>(6);}if prepared_question_form.is_some() {table_writer.write_entry::<::planus::Offset<self::QuestionForm>>(7);}if prepared_question_answer.is_some() {table_writer.write_entry::<::planus::Offset<self::AnsweredQuestion>>(8);}if prepared_author_harness.is_some() {table_writer.write_entry::<self::HarnessKind>(5);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_message);object_writer.write::<_, _, 4>(&prepared_text);object_writer.write::<_, _, 4>(&prepared_attachments);if let ::core::option::Option::Some(prepared_current_delegation) = prepared_current_delegation {object_writer.write::<_, _, 4>(&prepared_current_delegation);}if let ::core::option::Option::Some(prepared_attachment_spans) = prepared_attachment_spans {object_writer.write::<_, _, 4>(&prepared_attachment_spans);}if let ::core::option::Option::Some(prepared_author_model) = prepared_author_model {object_writer.write::<_, _, 4>(&prepared_author_model);}if let ::core::option::Option::Some(prepared_author_harness) = prepared_author_harness {object_writer.write::<_, _, 1>(&prepared_author_harness);}
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_message);object_writer.write::<_, _, 4>(&prepared_text);object_writer.write::<_, _, 4>(&prepared_attachments);if let ::core::option::Option::Some(prepared_current_delegation) = prepared_current_delegation {object_writer.write::<_, _, 4>(&prepared_current_delegation);}if let ::core::option::Option::Some(prepared_attachment_spans) = prepared_attachment_spans {object_writer.write::<_, _, 4>(&prepared_attachment_spans);}if let ::core::option::Option::Some(prepared_author_model) = prepared_author_model {object_writer.write::<_, _, 4>(&prepared_author_model);}if let ::core::option::Option::Some(prepared_question_form) = prepared_question_form {object_writer.write::<_, _, 4>(&prepared_question_form);}if let ::core::option::Option::Some(prepared_question_answer) = prepared_question_answer {object_writer.write::<_, _, 4>(&prepared_question_answer);}if let ::core::option::Option::Some(prepared_author_harness) = prepared_author_harness {object_writer.write::<_, _, 1>(&prepared_author_harness);}
                 
             });
         }builder.current_offset()
@@ -136171,6 +144908,14 @@ impl ::planus::WriteAsOffset<ChannelMessage> for ChannelMessage {
         
             
             &self.author_model,
+            
+        
+            
+            &self.question_form,
+            
+        
+            
+            &self.question_answer,
             
         
         )
@@ -136702,6 +145447,274 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+> ChannelMessageBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+    )
+>
+{
+    /// Setter for the [`question_form` field](ChannelMessage#structfield.question_form).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_form<T7>(self, value: T7) -> ChannelMessageBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+    )>
+    where T7: ::planus::WriteAsOptional<::planus::Offset<self::QuestionForm>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+        ) = self.0;ChannelMessageBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`question_form` field](ChannelMessage#structfield.question_form) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_form_as_null(self) -> ChannelMessageBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+            T6,
+        
+        (),
+    )>
+    {
+        self.question_form(())
+    }
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+> ChannelMessageBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+    )
+>
+{
+    /// Setter for the [`question_answer` field](ChannelMessage#structfield.question_answer).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_answer<T8>(self, value: T8) -> ChannelMessageBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+    )>
+    where T8: ::planus::WriteAsOptional<::planus::Offset<self::AnsweredQuestion>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+        ) = self.0;ChannelMessageBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`question_answer` field](ChannelMessage#structfield.question_answer) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn question_answer_as_null(self) -> ChannelMessageBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+            T6,
+        
+            T7,
+        
+        (),
+    )>
+    {
+        self.question_answer(())
+    }
+    
+}
+
 
 
 impl<
@@ -136720,6 +145733,10 @@ impl<
     
         T6,
     
+        T7,
+    
+        T8,
+    
 > ChannelMessageBuilder<(
     
         T0,
@@ -136735,6 +145752,10 @@ impl<
         T5,
     
         T6,
+    
+        T7,
+    
+        T8,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelMessage].
@@ -136762,6 +145783,10 @@ impl<
     
         T6: ::planus::WriteAsOptional<::planus::Offset<self::HarnessModel>>,
     
+        T7: ::planus::WriteAsOptional<::planus::Offset<self::QuestionForm>>,
+    
+        T8: ::planus::WriteAsOptional<::planus::Offset<self::AnsweredQuestion>>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelMessage>> for ChannelMessageBuilder<(
     
         T0,
@@ -136777,6 +145802,10 @@ impl<
         T5,
     
         T6,
+    
+        T7,
+    
+        T8,
     
 )> {
     type Prepared = ::planus::Offset<ChannelMessage>;
@@ -136803,6 +145832,10 @@ impl<
     
         T6: ::planus::WriteAsOptional<::planus::Offset<self::HarnessModel>>,
     
+        T7: ::planus::WriteAsOptional<::planus::Offset<self::QuestionForm>>,
+    
+        T8: ::planus::WriteAsOptional<::planus::Offset<self::AnsweredQuestion>>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelMessage>> for ChannelMessageBuilder<(
     
         T0,
@@ -136818,6 +145851,10 @@ impl<
         T5,
     
         T6,
+    
+        T7,
+    
+        T8,
     
 )> {
     type Prepared = ::planus::Offset<ChannelMessage>;
@@ -136844,6 +145881,10 @@ impl<
     
         T6: ::planus::WriteAsOptional<::planus::Offset<self::HarnessModel>>,
     
+        T7: ::planus::WriteAsOptional<::planus::Offset<self::QuestionForm>>,
+    
+        T8: ::planus::WriteAsOptional<::planus::Offset<self::AnsweredQuestion>>,
+    
 > ::planus::WriteAsOffset<ChannelMessage> for ChannelMessageBuilder<(
     
         T0,
@@ -136859,6 +145900,10 @@ impl<
         T5,
     
         T6,
+    
+        T7,
+    
+        T8,
     
 )> {
     #[inline]
@@ -136880,6 +145925,10 @@ impl<
             
                 v6,
             
+                v7,
+            
+                v8,
+            
         ) = &self.0;ChannelMessage::create(
             builder,
             
@@ -136896,6 +145945,10 @@ impl<
                 v5,
             
                 v6,
+            
+                v7,
+            
+                v8,
             
         )
     }
@@ -137001,6 +146054,32 @@ impl<'a> ChannelMessageRef<'a> {
             
         }
     
+        /// Getter for the [`question_form` field](ChannelMessage#structfield.question_form).
+        #[inline]
+        pub fn question_form(&self) -> ::planus::Result<::core::option::Option<self::QuestionFormRef<'a>>> {
+            
+            
+              
+              self.0.access(7, "ChannelMessage", "question_form")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`question_answer` field](ChannelMessage#structfield.question_answer).
+        #[inline]
+        pub fn question_answer(&self) -> ::planus::Result<::core::option::Option<self::AnsweredQuestionRef<'a>>> {
+            
+            
+              
+              self.0.access(8, "ChannelMessage", "question_answer")
+              
+            
+            
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelMessageRef<'a> {
@@ -137014,6 +146093,10 @@ impl<'a> ::core::fmt::Debug for ChannelMessageRef<'a> {
                 f.field("author_harness", &field_author_harness);
             }if let ::core::option::Option::Some(field_author_model) = self.author_model().transpose() {
                 f.field("author_model", &field_author_model);
+            }if let ::core::option::Option::Some(field_question_form) = self.question_form().transpose() {
+                f.field("question_form", &field_question_form);
+            }if let ::core::option::Option::Some(field_question_answer) = self.question_answer().transpose() {
+                f.field("question_answer", &field_question_answer);
             }
         f.finish()
     }
@@ -137044,6 +146127,18 @@ impl<'a> ::core::convert::TryFrom<ChannelMessageRef<'a>> for ChannelMessage {
                 ,author_model: 
                                 if let ::core::option::Option::Some(author_model) = value.author_model()? {
                                     ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(author_model)?))
+                                } else {
+                                    ::core::option::Option::None
+                                }
+                            ,question_form: 
+                                if let ::core::option::Option::Some(question_form) = value.question_form()? {
+                                    ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(question_form)?))
+                                } else {
+                                    ::core::option::Option::None
+                                }
+                            ,question_answer: 
+                                if let ::core::option::Option::Some(question_answer) = value.question_answer()? {
+                                    ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(question_answer)?))
                                 } else {
                                     ::core::option::Option::None
                                 }
@@ -137117,7 +146212,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageRef<'a> {
 /// The table `ChannelResponseListed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseListed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1229`
+/// * Table `ChannelResponseListed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1295`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -137523,7 +146618,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseListedRef<'a> {
 /// The table `ChannelResponseMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1233`
+/// * Table `ChannelResponseMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1299`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -137929,7 +147024,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMembersRef<'a> {
 /// The table `ChannelResponseChannel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChannel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1237`
+/// * Table `ChannelResponseChannel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1303`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -138234,7 +147329,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChannelRef<'a> {
 /// The table `ChannelReplyAck` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelReplyAck` in the file `crates/bkpr-protocol/src/wire/native.fbs:1238`
+/// * Table `ChannelReplyAck` in the file `crates/bkpr-protocol/src/wire/native.fbs:1304`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -138636,7 +147731,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelReplyAckRef<'a> {
 /// The table `ChannelResponsePosted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponsePosted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1242`
+/// * Table `ChannelResponsePosted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1308`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -139413,7 +148508,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponsePostedRef<'a> {
 /// The table `ChannelResponseHistory` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:1249`
+/// * Table `ChannelResponseHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:1315`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -140177,7 +149272,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseHistoryRef<'a> {
 /// The table `ChannelResponseMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1256`
+/// * Table `ChannelResponseMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1322`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -140482,7 +149577,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMessageRef<'a> {
 /// The table `ChannelResponseReadPosition` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseReadPosition` in the file `crates/bkpr-protocol/src/wire/native.fbs:1259`
+/// * Table `ChannelResponseReadPosition` in the file `crates/bkpr-protocol/src/wire/native.fbs:1325`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -140798,7 +149893,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseReadPositionRef<'a> {
 /// The table `ChannelResponseChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1260`
+/// * Table `ChannelResponseChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1326`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -141414,10 +150509,1031 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChangesRef<'a> {
 }
 
     
+/// The table `ChannelResponseQuestionResolved` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `ChannelResponseQuestionResolved` in the file `crates/bkpr-protocol/src/wire/native.fbs:1332`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct ChannelResponseQuestionResolved{
+    
+        /// The field `channel_id` in the table `ChannelResponseQuestionResolved`
+        pub channel_id: ::planus::alloc::string::String,
+        /// The field `message_id` in the table `ChannelResponseQuestionResolved`
+        pub message_id: ::planus::alloc::string::String,
+        /// The field `accepted` in the table `ChannelResponseQuestionResolved`
+        pub accepted: bool,
+        /// The field `state` in the table `ChannelResponseQuestionResolved`
+        pub state: self::QuestionState,
+        /// The field `revision` in the table `ChannelResponseQuestionResolved`
+        pub revision: u64,
+        /// The field `author_departed` in the table `ChannelResponseQuestionResolved`
+        pub author_departed: bool,
+        /// The field `wake_count` in the table `ChannelResponseQuestionResolved`
+        pub wake_count: u32,}
+
+
+
+impl ChannelResponseQuestionResolved {
+    /// Creates a [ChannelResponseQuestionResolvedBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> ChannelResponseQuestionResolvedBuilder<()> {
+        ChannelResponseQuestionResolvedBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_channel_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_message_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_accepted: impl ::planus::WriteAsDefault<bool, bool>,
+        field_state: impl ::planus::WriteAsUnion<self::QuestionState>,
+        field_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        field_author_departed: impl ::planus::WriteAsDefault<bool, bool>,
+        field_wake_count: impl ::planus::WriteAsDefault<u32, u32>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_channel_id = field_channel_id.prepare(builder);let prepared_message_id = field_message_id.prepare(builder);let prepared_accepted = field_accepted.prepare(builder, &false);let prepared_state = field_state.prepare(builder);let prepared_revision = field_revision.prepare(builder, &0);let prepared_author_departed = field_author_departed.prepare(builder, &false);let prepared_wake_count = field_wake_count.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<20> = ::core::default::Default::default();
+        if prepared_revision.is_some() {table_writer.write_entry::<u64>(5);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<self::QuestionState>>(4);if prepared_wake_count.is_some() {table_writer.write_entry::<u32>(7);}if prepared_accepted.is_some() {table_writer.write_entry::<bool>(2);}table_writer.write_entry::<u8>(3);if prepared_author_departed.is_some() {table_writer.write_entry::<bool>(6);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_revision) = prepared_revision {object_writer.write::<_, _, 8>(&prepared_revision);}object_writer.write::<_, _, 4>(&prepared_channel_id);object_writer.write::<_, _, 4>(&prepared_message_id);object_writer.write::<_, _, 4>(&prepared_state.offset());if let ::core::option::Option::Some(prepared_wake_count) = prepared_wake_count {object_writer.write::<_, _, 4>(&prepared_wake_count);}if let ::core::option::Option::Some(prepared_accepted) = prepared_accepted {object_writer.write::<_, _, 1>(&prepared_accepted);}object_writer.write::<_, _, 1>(&prepared_state.tag());if let ::core::option::Option::Some(prepared_author_departed) = prepared_author_departed {object_writer.write::<_, _, 1>(&prepared_author_departed);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<ChannelResponseQuestionResolved>> for ChannelResponseQuestionResolved {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelResponseQuestionResolved> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<ChannelResponseQuestionResolved>> for ChannelResponseQuestionResolved {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<ChannelResponseQuestionResolved>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<ChannelResponseQuestionResolved> for ChannelResponseQuestionResolved {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelResponseQuestionResolved> {
+        ChannelResponseQuestionResolved::create(
+            builder,
+        
+            
+            &self.channel_id,
+            
+        
+            
+            &self.message_id,
+            
+        
+            
+            self.accepted,
+            
+        
+            
+            &self.state,
+            
+        
+            
+            self.revision,
+            
+        
+            
+            self.author_departed,
+            
+        
+            
+            self.wake_count,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [ChannelResponseQuestionResolved] type.
+///
+/// Can be created using the [ChannelResponseQuestionResolved::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct ChannelResponseQuestionResolvedBuilder<State>(State);
+
+impl<
+    
+> ChannelResponseQuestionResolvedBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`channel_id` field](ChannelResponseQuestionResolved#structfield.channel_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn channel_id<T0>(self, value: T0) -> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        ChannelResponseQuestionResolvedBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> ChannelResponseQuestionResolvedBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`message_id` field](ChannelResponseQuestionResolved#structfield.message_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn message_id<T1>(self, value: T1) -> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;ChannelResponseQuestionResolvedBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> ChannelResponseQuestionResolvedBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`accepted` field](ChannelResponseQuestionResolved#structfield.accepted).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn accepted<T2>(self, value: T2) -> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;ChannelResponseQuestionResolvedBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`accepted` field](ChannelResponseQuestionResolved#structfield.accepted) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn accepted_as_default(self) -> ChannelResponseQuestionResolvedBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.accepted(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> ChannelResponseQuestionResolvedBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`state` field](ChannelResponseQuestionResolved#structfield.state).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn state<T3>(self, value: T3) -> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAsUnion<self::QuestionState>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;ChannelResponseQuestionResolvedBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> ChannelResponseQuestionResolvedBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )
+>
+{
+    /// Setter for the [`revision` field](ChannelResponseQuestionResolved#structfield.revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision<T4>(self, value: T4) -> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )>
+    where T4: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = self.0;ChannelResponseQuestionResolvedBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`revision` field](ChannelResponseQuestionResolved#structfield.revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision_as_default(self) -> ChannelResponseQuestionResolvedBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+> ChannelResponseQuestionResolvedBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )
+>
+{
+    /// Setter for the [`author_departed` field](ChannelResponseQuestionResolved#structfield.author_departed).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn author_departed<T5>(self, value: T5) -> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+    )>
+    where T5: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+        ) = self.0;ChannelResponseQuestionResolvedBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`author_departed` field](ChannelResponseQuestionResolved#structfield.author_departed) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn author_departed_as_default(self) -> ChannelResponseQuestionResolvedBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.author_departed(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+> ChannelResponseQuestionResolvedBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+    )
+>
+{
+    /// Setter for the [`wake_count` field](ChannelResponseQuestionResolved#structfield.wake_count).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn wake_count<T6>(self, value: T6) -> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+    )>
+    where T6: ::planus::WriteAsDefault<u32, u32>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+        ) = self.0;ChannelResponseQuestionResolvedBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`wake_count` field](ChannelResponseQuestionResolved#structfield.wake_count) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn wake_count_as_default(self) -> ChannelResponseQuestionResolvedBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.wake_count(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+> ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelResponseQuestionResolved].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelResponseQuestionResolved>
+        where Self: ::planus::WriteAsOffset<ChannelResponseQuestionResolved>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<bool, bool>,
+    
+        T3: ::planus::WriteAsUnion<self::QuestionState>,
+    
+        T4: ::planus::WriteAsDefault<u64, u64>,
+    
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
+        T6: ::planus::WriteAsDefault<u32, u32>,
+    
+> ::planus::WriteAs<::planus::Offset<ChannelResponseQuestionResolved>> for ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+)> {
+    type Prepared = ::planus::Offset<ChannelResponseQuestionResolved>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelResponseQuestionResolved> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<bool, bool>,
+    
+        T3: ::planus::WriteAsUnion<self::QuestionState>,
+    
+        T4: ::planus::WriteAsDefault<u64, u64>,
+    
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
+        T6: ::planus::WriteAsDefault<u32, u32>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<ChannelResponseQuestionResolved>> for ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+)> {
+    type Prepared = ::planus::Offset<ChannelResponseQuestionResolved>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<ChannelResponseQuestionResolved>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAsDefault<bool, bool>,
+    
+        T3: ::planus::WriteAsUnion<self::QuestionState>,
+    
+        T4: ::planus::WriteAsDefault<u64, u64>,
+    
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
+        T6: ::planus::WriteAsDefault<u32, u32>,
+    
+> ::planus::WriteAsOffset<ChannelResponseQuestionResolved> for ChannelResponseQuestionResolvedBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<ChannelResponseQuestionResolved> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+        ) = &self.0;ChannelResponseQuestionResolved::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [ChannelResponseQuestionResolved].
+#[derive(Copy, Clone)]
+pub struct ChannelResponseQuestionResolvedRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> ChannelResponseQuestionResolvedRef<'a> {
+    
+        /// Getter for the [`channel_id` field](ChannelResponseQuestionResolved#structfield.channel_id).
+        #[inline]
+        pub fn channel_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "ChannelResponseQuestionResolved", "channel_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`message_id` field](ChannelResponseQuestionResolved#structfield.message_id).
+        #[inline]
+        pub fn message_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(1, "ChannelResponseQuestionResolved", "message_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`accepted` field](ChannelResponseQuestionResolved#structfield.accepted).
+        #[inline]
+        pub fn accepted(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(2, "ChannelResponseQuestionResolved", "accepted")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
+        /// Getter for the [`state` field](ChannelResponseQuestionResolved#structfield.state).
+        #[inline]
+        pub fn state(&self) -> ::planus::Result<self::QuestionStateRef<'a>> {
+            
+            
+              
+              self.0.access_union_required(3, "ChannelResponseQuestionResolved", "state")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`revision` field](ChannelResponseQuestionResolved#structfield.revision).
+        #[inline]
+        pub fn revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(5, "ChannelResponseQuestionResolved", "revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`author_departed` field](ChannelResponseQuestionResolved#structfield.author_departed).
+        #[inline]
+        pub fn author_departed(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(6, "ChannelResponseQuestionResolved", "author_departed")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
+        /// Getter for the [`wake_count` field](ChannelResponseQuestionResolved#structfield.wake_count).
+        #[inline]
+        pub fn wake_count(&self) -> ::planus::Result<u32> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(7, "ChannelResponseQuestionResolved", "wake_count")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for ChannelResponseQuestionResolvedRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("ChannelResponseQuestionResolvedRef");
+        f.field("channel_id", &self.channel_id());f.field("message_id", &self.message_id());f.field("accepted", &self.accepted());f.field("state", &self.state());f.field("revision", &self.revision());f.field("author_departed", &self.author_departed());f.field("wake_count", &self.wake_count());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<ChannelResponseQuestionResolvedRef<'a>> for ChannelResponseQuestionResolved {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: ChannelResponseQuestionResolvedRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            channel_id: ::core::convert::Into::into(value.channel_id()?),message_id: ::core::convert::Into::into(value.message_id()?),accepted: ::core::convert::TryInto::try_into(value.accepted()?)?,state: ::core::convert::TryInto::try_into(value.state()?)?,revision: ::core::convert::TryInto::try_into(value.revision()?)?,author_departed: ::core::convert::TryInto::try_into(value.author_departed()?)?,wake_count: ::core::convert::TryInto::try_into(value.wake_count()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for ChannelResponseQuestionResolvedRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for ChannelResponseQuestionResolvedRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[ChannelResponseQuestionResolvedRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<ChannelResponseQuestionResolved>> for ChannelResponseQuestionResolved {
+    type Value = ::planus::Offset<ChannelResponseQuestionResolved>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<ChannelResponseQuestionResolved>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseQuestionResolvedRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[ChannelResponseQuestionResolvedRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The table `ChannelResponseAttachmentThumbnail` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:1266`
+/// * Table `ChannelResponseAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:1341`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -141821,7 +151937,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentThumbnailRef<'a> 
 /// The table `ChannelResponseAttachmentUploaded` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentUploaded` in the file `crates/bkpr-protocol/src/wire/native.fbs:1270`
+/// * Table `ChannelResponseAttachmentUploaded` in the file `crates/bkpr-protocol/src/wire/native.fbs:1345`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -142126,7 +152242,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentUploadedRef<'a> {
 /// The table `ChannelResponseAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1271`
+/// * Table `ChannelResponseAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1346`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -142515,7 +152631,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentRef<'a> {
 /// The table `ChannelResponseAttachmentResolved` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentResolved` in the file `crates/bkpr-protocol/src/wire/native.fbs:1275`
+/// * Table `ChannelResponseAttachmentResolved` in the file `crates/bkpr-protocol/src/wire/native.fbs:1350`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -142820,7 +152936,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentResolvedRef<'a> {
 /// The table `ChannelResponseArchivedWorkspaces` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:1276`
+/// * Table `ChannelResponseArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:1351`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -143226,7 +153342,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseArchivedWorkspacesRef<'a> {
 /// The table `ChannelResponseExplicitMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1280`
+/// * Table `ChannelResponseExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1355`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -143632,7 +153748,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseExplicitMembersRef<'a> {
 /// The table `ChannelCatalogUpsert` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogUpsert` in the file `crates/bkpr-protocol/src/wire/native.fbs:1284`
+/// * Table `ChannelCatalogUpsert` in the file `crates/bkpr-protocol/src/wire/native.fbs:1359`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -143937,7 +154053,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogUpsertRef<'a> {
 /// The table `ChannelCatalogWorkspaceClosed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogWorkspaceClosed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1288`
+/// * Table `ChannelCatalogWorkspaceClosed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1363`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -144242,7 +154358,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogWorkspaceClosedRef<'a> {
 /// The union `ChannelCatalogChangeBody` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelCatalogChangeBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1289`
+/// * Union `ChannelCatalogChangeBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1364`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -144427,7 +154543,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelCatalogChangeBodyRef<'a> {
 /// The table `ChannelCatalogChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1290`
+/// * Table `ChannelCatalogChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1365`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -144722,7 +154838,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogChangeRef<'a> {
 /// The table `ChannelResponseCatalogSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1291`
+/// * Table `ChannelResponseCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1366`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -145228,7 +155344,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogSnapshotRef<'a> {
 /// The table `ChannelResponseCatalogChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1296`
+/// * Table `ChannelResponseCatalogChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1371`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -145726,7 +155842,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogChangesRef<'a> {
 /// The table `ChannelResponseCatalogReset` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogReset` in the file `crates/bkpr-protocol/src/wire/native.fbs:1301`
+/// * Table `ChannelResponseCatalogReset` in the file `crates/bkpr-protocol/src/wire/native.fbs:1376`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -145952,7 +156068,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogResetRef<'a> {
 /// The table `ChannelRosterEntry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRosterEntry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1302`
+/// * Table `ChannelRosterEntry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1377`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -146608,7 +156724,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRosterEntryRef<'a> {
 /// The table `ChannelResponseUserRoster` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:1308`
+/// * Table `ChannelResponseUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:1383`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -147014,7 +157130,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseUserRosterRef<'a> {
 /// The union `ChannelResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1312`
+/// * Union `ChannelResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1387`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -147073,6 +157189,9 @@ pub enum ChannelResponse{
     
         /// The variant of type `ChannelResponseAttachmentThumbnail` in the union `ChannelResponse`
         ChannelResponseAttachmentThumbnail(::planus::alloc::boxed::Box<self::ChannelResponseAttachmentThumbnail>),
+    
+        /// The variant of type `ChannelResponseQuestionResolved` in the union `ChannelResponse`
+        ChannelResponseQuestionResolved(::planus::alloc::boxed::Box<self::ChannelResponseQuestionResolved>),
     
 }
 
@@ -147228,6 +157347,14 @@ impl ChannelResponse {
         ::planus::UnionOffset::new(18, value.prepare(builder).downcast())
     }
 
+    #[inline]
+    pub fn create_channel_response_question_resolved(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::ChannelResponseQuestionResolved>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(19, value.prepare(builder).downcast())
+    }
+
     
 }
 
@@ -147255,6 +157382,7 @@ impl ::planus::WriteAsUnion<ChannelResponse> for ChannelResponse {
             Self::ChannelResponseUserRoster(value) => Self::create_channel_response_user_roster(builder, value),
             Self::ChannelResponseAttachmentResolved(value) => Self::create_channel_response_attachment_resolved(builder, value),
             Self::ChannelResponseAttachmentThumbnail(value) => Self::create_channel_response_attachment_thumbnail(builder, value),
+            Self::ChannelResponseQuestionResolved(value) => Self::create_channel_response_question_resolved(builder, value),
             
         }
     }
@@ -147453,6 +157581,16 @@ impl ChannelResponseBuilder<::planus::Uninitialized> {
         value: T,
     ) -> ChannelResponseBuilder<::planus::Initialized<18, T>>
         where T: ::planus::WriteAsOffset<self::ChannelResponseAttachmentThumbnail> {
+        ChannelResponseBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`ChannelResponseQuestionResolved` variant](ChannelResponse#variant.ChannelResponseQuestionResolved).
+    #[inline]
+    pub fn channel_response_question_resolved<T>(
+        self,
+        value: T,
+    ) -> ChannelResponseBuilder<::planus::Initialized<19, T>>
+        where T: ::planus::WriteAsOffset<self::ChannelResponseQuestionResolved> {
         ChannelResponseBuilder(::planus::Initialized(value))
     }
 
@@ -147775,6 +157913,23 @@ impl<T> ::planus::WriteAsOptionalUnion<ChannelResponse> for ChannelResponseBuild
         ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
     }
 }
+impl<T> ::planus::WriteAsUnion<ChannelResponse> for ChannelResponseBuilder<::planus::Initialized<19, T>>
+    where T: ::planus::WriteAsOffset<self::ChannelResponseQuestionResolved>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<ChannelResponse> {
+        ::planus::UnionOffset::new(19, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<ChannelResponse> for ChannelResponseBuilder<::planus::Initialized<19, T>>
+    where T: ::planus::WriteAsOffset<self::ChannelResponseQuestionResolved>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<ChannelResponse>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
 
 
 /// Reference to a deserialized [ChannelResponse].
@@ -147798,6 +157953,7 @@ pub enum ChannelResponseRef<'a>{
     ChannelResponseUserRoster(self::ChannelResponseUserRosterRef<'a>),
     ChannelResponseAttachmentResolved(self::ChannelResponseAttachmentResolvedRef<'a>),
     ChannelResponseAttachmentThumbnail(self::ChannelResponseAttachmentThumbnailRef<'a>),
+    ChannelResponseQuestionResolved(self::ChannelResponseQuestionResolvedRef<'a>),
     
 }
 
@@ -147862,6 +158018,9 @@ impl<'a> ::core::convert::TryFrom<ChannelResponseRef<'a>> for ChannelResponse {
                 ChannelResponseRef::ChannelResponseAttachmentThumbnail(value) => Self::ChannelResponseAttachmentThumbnail(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
                 
             
+                ChannelResponseRef::ChannelResponseQuestionResolved(value) => Self::ChannelResponseQuestionResolved(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
         })
     }
 }
@@ -147871,7 +158030,7 @@ impl<'a> ::core::convert::TryFrom<ChannelResponseRef<'a>> for ChannelResponse {
 impl<'a> ::planus::TableReadUnion<'a> for ChannelResponseRef<'a> {
     fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
         match tag {
-            1 => ::core::result::Result::Ok(Self::ChannelResponseListed(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::ChannelResponseMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::ChannelResponseChannel(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::ChannelResponsePosted(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::ChannelResponseHistory(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::ChannelResponseMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::ChannelResponseReadPosition(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::ChannelResponseChanges(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::ChannelResponseAttachmentUploaded(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::ChannelResponseAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::ChannelResponseArchivedWorkspaces(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::ChannelResponseExplicitMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::ChannelResponseCatalogSnapshot(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::ChannelResponseCatalogChanges(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::ChannelResponseCatalogReset(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::ChannelResponseUserRoster(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::ChannelResponseAttachmentResolved(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::ChannelResponseAttachmentThumbnail(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+            1 => ::core::result::Result::Ok(Self::ChannelResponseListed(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::ChannelResponseMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::ChannelResponseChannel(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::ChannelResponsePosted(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::ChannelResponseHistory(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::ChannelResponseMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::ChannelResponseReadPosition(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::ChannelResponseChanges(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::ChannelResponseAttachmentUploaded(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::ChannelResponseAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::ChannelResponseArchivedWorkspaces(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::ChannelResponseExplicitMembers(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::ChannelResponseCatalogSnapshot(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::ChannelResponseCatalogChanges(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::ChannelResponseCatalogReset(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::ChannelResponseUserRoster(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::ChannelResponseAttachmentResolved(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::ChannelResponseAttachmentThumbnail(::planus::TableRead::from_buffer(buffer, field_offset)?)),19 => ::core::result::Result::Ok(Self::ChannelResponseQuestionResolved(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
         }
     }
 }
@@ -147887,7 +158046,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelResponseRef<'a> {
 /// The table `ChannelPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1332`
+/// * Table `ChannelPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1408`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -148182,7 +158341,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelPayloadRef<'a> {
 /// The table `RoleAttribution` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleAttribution` in the file `crates/bkpr-protocol/src/wire/native.fbs:1333`
+/// * Table `RoleAttribution` in the file `crates/bkpr-protocol/src/wire/native.fbs:1409`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -148582,7 +158741,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleAttributionRef<'a> {
 /// The table `RoleThread` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleThread` in the file `crates/bkpr-protocol/src/wire/native.fbs:1334`
+/// * Table `RoleThread` in the file `crates/bkpr-protocol/src/wire/native.fbs:1410`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -148995,7 +159154,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleThreadRef<'a> {
 /// The table `RoleGrant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1335`
+/// * Table `RoleGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1411`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -150153,7 +160312,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleGrantRef<'a> {
 /// The table `RoleApproval` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleApproval` in the file `crates/bkpr-protocol/src/wire/native.fbs:1345`
+/// * Table `RoleApproval` in the file `crates/bkpr-protocol/src/wire/native.fbs:1421`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -151504,7 +161663,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleApprovalRef<'a> {
 /// The table `RoleResponseActivity` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:1356`
+/// * Table `RoleResponseActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:1432`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -151730,7 +161889,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseActivityRef<'a> {
 /// The table `RoleResponseSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1357`
+/// * Table `RoleResponseSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1433`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -152224,7 +162383,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseSnapshotRef<'a> {
 /// The table `RoleResponseUpdated` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseUpdated` in the file `crates/bkpr-protocol/src/wire/native.fbs:1362`
+/// * Table `RoleResponseUpdated` in the file `crates/bkpr-protocol/src/wire/native.fbs:1438`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -152548,7 +162707,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseUpdatedRef<'a> {
 /// The union `RoleResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RoleResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1363`
+/// * Union `RoleResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1439`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -152776,7 +162935,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RoleResponseRef<'a> {
 /// The table `RolePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RolePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1364`
+/// * Table `RolePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1440`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -153071,7 +163230,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RolePayloadRef<'a> {
 /// The table `DisplayAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1365`
+/// * Table `DisplayAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1441`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -153376,7 +163535,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayAttachmentRef<'a> {
 /// The union `DisplayController` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayController` in the file `crates/bkpr-protocol/src/wire/native.fbs:1366`
+/// * Union `DisplayController` in the file `crates/bkpr-protocol/src/wire/native.fbs:1442`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -153561,7 +163720,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayControllerRef<'a> {
 /// The table `DisplayControl` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayControl` in the file `crates/bkpr-protocol/src/wire/native.fbs:1367`
+/// * Table `DisplayControl` in the file `crates/bkpr-protocol/src/wire/native.fbs:1443`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -154099,7 +164258,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayControlRef<'a> {
 /// The table `DisplayOpened` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayOpened` in the file `crates/bkpr-protocol/src/wire/native.fbs:1368`
+/// * Table `DisplayOpened` in the file `crates/bkpr-protocol/src/wire/native.fbs:1444`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -154520,7 +164679,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayOpenedRef<'a> {
 /// The table `DisplayApplied` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayApplied` in the file `crates/bkpr-protocol/src/wire/native.fbs:1369`
+/// * Table `DisplayApplied` in the file `crates/bkpr-protocol/src/wire/native.fbs:1445`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -154746,7 +164905,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayAppliedRef<'a> {
 /// The table `DisplayViewportOpened` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayViewportOpened` in the file `crates/bkpr-protocol/src/wire/native.fbs:1370`
+/// * Table `DisplayViewportOpened` in the file `crates/bkpr-protocol/src/wire/native.fbs:1446`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -154972,7 +165131,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayViewportOpenedRef<'a> {
 /// The union `DisplayResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1371`
+/// * Union `DisplayResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1447`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -155243,7 +165402,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayResponseRef<'a> {
 /// The table `DisplayPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1372`
+/// * Table `DisplayPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1448`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -155538,7 +165697,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayPayloadRef<'a> {
 /// The union `Payload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Payload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1373`
+/// * Union `Payload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1449`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -155895,7 +166054,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PayloadRef<'a> {
 /// The table `Request` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Request` in the file `crates/bkpr-protocol/src/wire/native.fbs:1374`
+/// * Table `Request` in the file `crates/bkpr-protocol/src/wire/native.fbs:1450`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -156644,7 +166803,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestRef<'a> {
 /// The table `OptionalPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1381`
+/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1457`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -156939,7 +167098,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPayloadRef<'a> {
 /// The table `OptionalFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1382`
+/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1458`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -157234,7 +167393,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalFailureRef<'a> {
 /// The table `Response` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1383`
+/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1459`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -158030,7 +168189,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ResponseRef<'a> {
 /// The table `ChannelMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1385`
+/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1461`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -158537,7 +168696,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMentionSpanRef<'a> {
 /// The table `ChannelResolvedMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1390`
+/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1466`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize

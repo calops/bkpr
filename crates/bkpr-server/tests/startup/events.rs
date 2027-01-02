@@ -39,6 +39,7 @@ fn events_history() -> ChannelRequest {
         supports_file_attachments: true,
         supports_attachment_spans: true,
         supports_events: true,
+        supports_questions: false,
     }
 }
 
@@ -677,6 +678,7 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
             supports_file_attachments,
             supports_attachment_spans,
             supports_events,
+            supports_questions: false,
             ..
         } = events_history()
         else {
@@ -690,6 +692,7 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
             supports_file_attachments,
             supports_attachment_spans,
             supports_events,
+            supports_questions: false,
         }) else {
             panic!("expected event history");
         };
@@ -826,6 +829,7 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
             supports_file_attachments: true,
             supports_attachment_spans: true,
             supports_events: true,
+            supports_questions: false,
         }) else {
             panic!("expected event history");
         };

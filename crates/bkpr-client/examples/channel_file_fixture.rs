@@ -154,6 +154,7 @@ fn seed(
                 mention_spans: Vec::new(),
                 source: None,
                 acknowledge_reply: false,
+                questions: Vec::new(),
             },
         },
     )?;

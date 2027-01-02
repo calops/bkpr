@@ -2179,6 +2179,7 @@ impl Coordinator {
                                 request: ChannelRequest::Read {
                                     supports_attachment_spans: true,
                                     supports_events: true,
+                                    supports_questions: false,
                                     supports_file_attachments: true,
                                     channel_id,
                                     message_id: message_id.clone(),
@@ -3291,6 +3292,8 @@ mod tests {
                             direct: false,
                             role_thread: None,
                             unread_attention_count: 0,
+                            open_questions: None,
+                            question_change: 0,
                         },
                     )
                 })
@@ -3651,6 +3654,8 @@ mod tests {
                                 direct: false,
                                 role_thread: None,
                                 unread_attention_count: 1,
+                                open_questions: None,
+                                question_change: 0,
                             }],
                             next_after,
                         }),
@@ -3690,6 +3695,8 @@ mod tests {
                             current_delegation: None,
                             author_harness: None,
                             author_model: None,
+                            question_form: None,
+                            question_answer: None,
                         }),
                     }),
                 );

@@ -919,6 +919,7 @@ impl Store {
                 supports_file_attachments,
                 supports_attachment_spans,
                 supports_events,
+                ..
             } => Ok((
                 files::compatible_read(
                     self.history(
@@ -940,6 +941,7 @@ impl Store {
                 supports_file_attachments,
                 supports_attachment_spans,
                 supports_events,
+                ..
             } => Ok((
                 files::compatible_read(
                     self.read(
@@ -1290,6 +1292,8 @@ impl Store {
                     direct: false,
                     role_thread: None,
                     unread_attention_count: 0,
+                    open_questions: None,
+                    question_change: 0,
                 },
             },
             false,
@@ -2661,6 +2665,8 @@ impl Store {
             current_delegation,
             author_harness: optional_json(row, 3)?,
             author_model: optional_json(row, 4)?,
+            question_form: None,
+            question_answer: None,
             attachment_spans: if supports_attachment_spans {
                 read_attachment_spans(row)?
             } else {
@@ -2753,6 +2759,7 @@ impl Store {
                     Ok(ChannelChange {
                         sequence: r.get(0)?,
                         kind: decode_change(r.get(1)?)?,
+                        message_id: None,
                     })
                 },
             )?
@@ -3200,6 +3207,8 @@ impl StoredChannel {
                 archived,
             }),
             unread_attention_count,
+            open_questions: None,
+            question_change: 0,
         }
     }
 
@@ -3659,6 +3668,7 @@ fn add_change(
         ChannelChangeKind::Settings => 1,
         ChannelChangeKind::Membership => 2,
         ChannelChangeKind::ReadPosition => 3,
+        ChannelChangeKind::Question => anyhow::bail!("question changes are not stored"),
     };
     tx.execute(
         "INSERT INTO changes VALUES(?1,?2,?3,?4)",

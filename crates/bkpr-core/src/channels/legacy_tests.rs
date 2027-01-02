@@ -120,6 +120,7 @@ fn history(
             ChannelRequest::History {
                 supports_attachment_spans: false,
                 supports_events: false,
+                supports_questions: false,
                 supports_file_attachments: true,
                 channel_id: id.clone(),
                 before: None,

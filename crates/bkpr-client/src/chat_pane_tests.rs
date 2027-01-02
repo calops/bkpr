@@ -104,6 +104,8 @@ fn add_channel(app: &mut App) {
             direct: false,
             role_thread: None,
             unread_attention_count: 0,
+            open_questions: None,
+            question_change: 0,
         },
     )]));
 }
