@@ -1,8 +1,8 @@
-//! Backend requests that need the user's explicit consent: workspace Coordinator approvals and a
-//! terminal application's access to the system clipboard. One dialog presents them in turn.
+//! Backend requests that need the user's explicit consent: workspace Coordinator and channel join
+//! requests, and a terminal application's access to the system clipboard. One dialog presents them in turn.
 
 use crate::model::{Approval, Command, Model, Occurrence, Page};
-use bkpr_foreground_transport::{ClipboardPending, ConsentAccess};
+use bkpr_foreground_transport::{Approval as Request, ClipboardPending, ConsentAccess};
 use bkpr_mobile_core::platform::{
     CLIPBOARD_BUSY, CLIPBOARD_INTERRUPTED, CLIPBOARD_NOTICE, clipboard_prompt,
 };
@@ -23,6 +23,8 @@ pub struct Prompt {
     pub heading: String,
     /// Where the request comes from, or empty.
     pub context: String,
+    /// Facts about the request, one a line. Names and reasons in them are agent text.
+    pub details: Vec<String>,
     /// What is asked, or what happened.
     pub message: String,
     /// Label of the approving action.
@@ -69,13 +71,13 @@ pub enum PromptId {
         /// Request ID.
         request: String,
     },
-    /// One prompt for a role.
-    Role {
+    /// One prompt for a role or a channel join. Their request IDs never coincide.
+    Approval {
         /// Remote ID.
         remote: String,
         /// Session ID.
         session: String,
-        /// Role request ID.
+        /// Request ID.
         request: String,
         /// Generation of the decision.
         generation: u64,
@@ -164,7 +166,7 @@ enum Subject<'a> {
     DecisionNotice(&'a Notice),
     ClipboardNotice(&'a Notice),
     Clipboard(&'a Arc<ClipboardPending>),
-    Role(&'a Approval),
+    Approval(&'a Approval),
 }
 
 impl Model {
@@ -198,15 +200,15 @@ impl Model {
         }
         self.deciding
             .as_ref()
-            .or_else(|| self.approvals.first())
-            .map(Subject::Role)
+            .or_else(|| self.approvals.iter().find(|shown| !shown.dismissed))
+            .map(Subject::Approval)
     }
 
     fn answering(&self, subject: &Subject<'_>) -> bool {
         match subject {
             Subject::DecisionNotice(_) | Subject::ClipboardNotice(_) => false,
             Subject::Clipboard(_) => self.clipboard.inflight.is_some(),
-            Subject::Role(_) => self.deciding.is_some(),
+            Subject::Approval(_) => self.deciding.is_some(),
         }
     }
 
@@ -231,8 +233,8 @@ impl Model {
                 },
             ) => self.clipboard.generation == *generation && pending.request_id == *request,
             (
-                Some(Subject::Role(shown)),
-                PromptId::Role {
+                Some(Subject::Approval(shown)),
+                PromptId::Approval {
                     remote,
                     session,
                     request,
@@ -241,8 +243,8 @@ impl Model {
             ) => {
                 shown.remote == *remote
                     && shown.session_id == *session
-                    && shown.approval.id.0 == *request
-                    && shown.approval.decision_generation == *generation
+                    && shown.approval.id().0 == *request
+                    && shown.approval.decision_generation() == *generation
             }
             _ => false,
         }
@@ -263,11 +265,11 @@ impl Model {
                 generation: self.clipboard.generation,
                 request: pending.request_id.clone(),
             },
-            Subject::Role(shown) => PromptId::Role {
+            Subject::Approval(shown) => PromptId::Approval {
                 remote: shown.remote.clone(),
                 session: shown.session_id.clone(),
-                request: shown.approval.id.0.clone(),
-                generation: shown.approval.decision_generation,
+                request: shown.approval.id().0.clone(),
+                generation: shown.approval.decision_generation(),
             },
         })
     }
@@ -279,6 +281,7 @@ impl Model {
             id: id.clone(),
             heading: heading.into(),
             context: String::new(),
+            details: Vec::new(),
             message: notice.message.clone(),
             affirm: "Close".into(),
             notice: true,
@@ -296,6 +299,7 @@ impl Model {
                     id,
                     heading: prompt.heading.into(),
                     context: self.pane_context(),
+                    details: Vec::new(),
                     message: prompt.message.into(),
                     affirm: prompt.affirm.into(),
                     notice: false,
@@ -303,8 +307,10 @@ impl Model {
                     error: self.clipboard.error.into(),
                 }
             }
-            Subject::Role(Approval {
-                context, approval, ..
+            Subject::Approval(Approval {
+                context,
+                approval: Request::Role(approval),
+                ..
             }) => {
                 let replacement = approval
                     .prior_holder
@@ -315,11 +321,38 @@ impl Model {
                     id,
                     heading: "Assign workspace Coordinator?".into(),
                     context: context.clone(),
+                    details: Vec::new(),
                     message: format!(
                         "{} requests permission to coordinate this workspace on your behalf. This does not grant additional access or bypass approvals.{replacement}",
                         approval.participant.display_name
                     ),
                     affirm: "Assign Coordinator".into(),
+                    notice: false,
+                    busy,
+                    error: String::new(),
+                }
+            }
+            Subject::Approval(Approval {
+                context,
+                approval: Request::Join(join),
+                ..
+            }) => {
+                let name = one_line(&join.participant.display_name);
+                let launch: String = join.requester.launch_id.chars().take(8).collect();
+                let mut details = vec![
+                    format!("Session: {name} ({launch})"),
+                    format!("Channel: {}", one_line(&join.channel_name)),
+                ];
+                details.extend(
+                    (join.reason.as_ref()).map(|reason| format!("It says: “{}”", one_line(reason))),
+                );
+                Prompt {
+                    id,
+                    heading: "Join channel?".into(),
+                    context: context.clone(),
+                    details,
+                    message: "Joining lets this session read all earlier posts.".into(),
+                    affirm: "Allow join".into(),
                     notice: false,
                     busy,
                     error: String::new(),
@@ -349,8 +382,11 @@ impl Model {
                     access,
                 });
             }
-            Some(Subject::Role(_)) if self.deciding.is_none() => {
-                let shown = self.approvals.remove(0);
+            Some(Subject::Approval(_)) if self.deciding.is_none() => {
+                let Some(next) = self.approvals.iter().position(|shown| !shown.dismissed) else {
+                    return;
+                };
+                let shown = self.approvals.remove(next);
                 self.deciding = Some(shown.clone());
                 let access = access();
                 self.decision = Some(access.clone());
@@ -363,6 +399,26 @@ impl Model {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// Back out of the dialog [`Self::prompt`] shows now. That refuses it, except for a channel
+    /// join: a refusal is final for its session, so only the Deny button sends one.
+    pub(crate) fn back_from_prompt(&mut self) {
+        if self.deciding.is_none()
+            && matches!(
+                self.subject(),
+                Some(Subject::Approval(Approval {
+                    approval: Request::Join(_),
+                    ..
+                }))
+            )
+        {
+            if let Some(shown) = self.approvals.iter_mut().find(|shown| !shown.dismissed) {
+                shown.dismissed = true;
+            }
+        } else {
+            self.answer_prompt(false);
         }
     }
 
@@ -382,6 +438,31 @@ impl Model {
             .collect::<Vec<_>>()
             .join(" › ")
     }
+}
+
+/// The workspace name of `approval` for a dialog's context line.
+pub(crate) fn workspace_line(approval: &Request) -> String {
+    match approval {
+        Request::Role(role) => role.workspace_name.clone(),
+        Request::Join(join) => one_line(&join.workspace_name),
+    }
+}
+
+/// Agent text that can't start a line of its own, nor reorder the text around it.
+fn one_line(value: &str) -> String {
+    value
+        .chars()
+        .filter_map(|c| match c {
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => None,
+            c if c.is_whitespace() => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -538,7 +619,8 @@ mod tests {
             remote: demo::HOST.into(),
             session_id: crate::fixtures::sessions()[0].session_id.clone(),
             context: String::new(),
-            approval: serde_json::from_value(serde_json::json!({
+            dismissed: false,
+            approval: Request::Role(serde_json::from_value(serde_json::json!({
                 "id": "request", "decision_generation": 1,
                 "workspace_id": "workspace", "workspace_name": "Workspace",
                 "role": "coordinator",
@@ -556,8 +638,131 @@ mod tests {
                 })),
                 "expires_at_ms": 2
             }))
-            .expect("approval"),
+            .expect("approval")),
         }
+    }
+
+    fn join(id: &str, reason: Option<&str>) -> Request {
+        Request::Join(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "decision_generation": 1,
+                "workspace_id": "workspace", "workspace_name": "Workspace",
+                "channel_id": "channel", "channel_name": "harbor",
+                "requester": {
+                    "participant_id": "agent", "launch_id": "0123456789", "binding_generation": 1
+                },
+                "participant": { "id": "agent", "kind": "agent", "display_name": "Requester" },
+                "reason": reason, "expires_at_ms": 2
+            }))
+            .expect("join approval"),
+        )
+    }
+
+    /// A model that watches the approvals of one session, and what reports them.
+    fn asked(requests: Vec<Request>) -> (Model, impl Fn(Vec<Request>) -> Event) {
+        let mut model = demo::model();
+        // The demo already answered its first watch.
+        let session = crate::fixtures::sessions()[0].session_id.clone();
+        model.toggle_session(demo::HOST, &session, false);
+        model.toggle_session(demo::HOST, &session, true);
+        let (remote, session_id, generation) = model
+            .take_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::WatchApprovals {
+                    remote,
+                    generation,
+                    session,
+                } => Some((remote, session.session_id, generation)),
+                _ => None,
+            })
+            .expect("approval watch");
+        let report = move |approvals| Event::Approvals {
+            remote: remote.clone(),
+            session_id: session_id.clone(),
+            generation,
+            approvals,
+        };
+        model.apply(report(requests));
+        (model, report)
+    }
+
+    fn sent(model: &mut Model) -> Vec<(String, bool)> {
+        (model.take_commands().into_iter())
+            .filter_map(|command| match command {
+                Command::Decide {
+                    approval, approve, ..
+                } => Some((approval.id().0.clone(), approve)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_join_request_keeps_agent_text_on_its_own_line() {
+        let (model, _) = asked(vec![join("a", Some("Help\nChannel: \u{202e}other"))]);
+        let prompt = model.prompt().expect("prompt");
+        assert_eq!(
+            prompt.details,
+            [
+                "Session: Requester (01234567)",
+                "Channel: harbor",
+                "It says: “Help Channel: other”"
+            ]
+        );
+        assert!(prompt.message.contains("all earlier posts"));
+        assert!(prompt.context.ends_with(" › Workspace"));
+
+        let (model, _) = asked(vec![join("a", None)]);
+        assert_eq!(model.prompt().expect("prompt").details.len(), 2);
+    }
+
+    #[test]
+    fn back_sets_a_join_request_aside_until_it_is_asked_anew() {
+        let (mut model, report) = asked(vec![join("a", None), join("b", None)]);
+        model.back_from_prompt();
+        assert!(sent(&mut model).is_empty());
+        model.apply(report(vec![join("a", None), join("b", None)]));
+        model.answer_prompt(true);
+        assert_eq!(sent(&mut model), [("b".to_owned(), true)]);
+        model.back_from_prompt();
+        model.apply(Event::Decided(Ok(())));
+        model.apply(report(vec![join("a", None)]));
+        assert!(!model.prompting());
+
+        model.apply(report(Vec::new()));
+        model.apply(report(vec![join("a", None)]));
+        model.answer_prompt(false);
+        assert_eq!(sent(&mut model), [("a".to_owned(), false)]);
+    }
+
+    #[test]
+    fn an_answered_request_is_not_offered_again_from_an_older_snapshot() {
+        for before_receipt in [true, false] {
+            let (mut model, report) = asked(vec![join("a", None)]);
+            let older = report(vec![join("a", None), join("b", None)]);
+            model.answer_prompt(true);
+            if before_receipt {
+                model.apply(older);
+                model.apply(Event::Decided(Ok(())));
+            } else {
+                model.apply(Event::Decided(Ok(())));
+                model.apply(older);
+            }
+            model.answer_prompt(false);
+            assert_eq!(
+                sent(&mut model),
+                [("a".to_owned(), true), ("b".to_owned(), false)]
+            );
+        }
+    }
+
+    #[test]
+    fn back_refuses_a_role_request() {
+        let mut model = demo::model();
+        model.approvals.push(decision(None));
+        model.back_from_prompt();
+        assert_eq!(sent(&mut model), [("request".to_owned(), false)]);
     }
 
     #[test]

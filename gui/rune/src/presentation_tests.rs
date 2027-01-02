@@ -20,7 +20,7 @@ use crate::worker::{BarFrame, BarPaper, Device};
 use crate::{motion, theme};
 use bkpr_foreground_transport::{
     ChannelUpdate, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
-    HistoryPage, HostProfile, MessageEntry, RoleApproval, RoleRequestId, SavedProfile,
+    HistoryPage, HostProfile, MessageEntry, RoleRequestId, SavedProfile,
 };
 use bkpr_mobile_core::chat_images::{Cancellation, Key};
 use bkpr_mobile_core::chat_markdown::ChatBlockKind;
@@ -29,7 +29,7 @@ use bkpr_protocol::channels::{
     ChannelCursor, ChannelId, ChannelMentionBinding, MessageId, Participant, ParticipantId,
     ParticipantKind,
 };
-use bkpr_protocol::roles::WorkspaceRole;
+use bkpr_protocol::roles::{RoleApproval, WorkspaceRole};
 use rune::runtime::input::app_ime::KeyboardEdit;
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
 use rune::{
@@ -2465,7 +2465,8 @@ fn role(s: &mut AppState, session: &str, generation: u64) {
             remote: "cli".into(),
             session_id: session.into(),
             context: String::new(),
-            approval,
+            approval: bkpr_foreground_transport::Approval::Role(approval),
+            dismissed: false,
         }];
     });
 }

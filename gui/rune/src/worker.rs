@@ -17,17 +17,17 @@ use crate::model::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, AuthorityChanged, ChannelUpdate, ChannelWatchUpdates,
-    ClipboardDecision, ClipboardPending, ClipboardResponse, ClipboardSender, ConsentAccess,
-    CreationOutcome, DownloadedAttachment, Endpoint, HostProfile, MAX_ATTACHMENT_BYTES,
-    PaneInputOutcome, PaneInputSender, PaneScene, PostOutcome, RoleApproval, RoleDecision,
+    Approval, AttachmentDescriptor, AttachmentId, AuthorityChanged, ChannelUpdate,
+    ChannelWatchUpdates, ClipboardDecision, ClipboardPending, ClipboardResponse, ClipboardSender,
+    ConsentAccess, CreationOutcome, Decision, DownloadedAttachment, Endpoint, HostProfile,
+    MAX_ATTACHMENT_BYTES, PaneInputOutcome, PaneInputSender, PaneScene, PostOutcome,
     SessionListFailed, SessionRefused, Size, SshPasswordAvailable, UsageView, UserIdentity,
     clipboard_channel, create_agent, create_shell, discover_host_key,
     download_attachment_with_progress, enroll_ssh_key, find_workspace_channel, list_existing_panes,
     list_existing_sessions, list_managed_harnesses, list_workspace_channels, new_post_key,
     pane_input_channel, post_channel, read_attachment, read_attachment_preview,
-    read_channel_history, read_channel_roster, upload_channel_file, watch_channel,
-    watch_existing_with_input, watch_role_approvals, watch_usage,
+    read_channel_history, read_channel_roster, upload_channel_file, watch_approvals, watch_channel,
+    watch_existing_with_input, watch_usage,
 };
 use bkpr_mobile_core::chat_draft::PostRequest;
 use bkpr_mobile_core::chat_images::{
@@ -338,7 +338,7 @@ impl Drop for PaneWatch {
 
 struct Approvals {
     stop: watch::Sender<bool>,
-    decisions: mpsc::Sender<RoleDecision>,
+    decisions: mpsc::Sender<Decision>,
     /// Access of the latest decision, revoked when the watch stops.
     deciding: Option<ConsentAccess>,
     /// Cleared when the watch is stopped rather than ending by itself.
@@ -1615,7 +1615,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 return;
             }
             let (stop, stopped) = watch::channel(false);
-            let (decisions, decided) = mpsc::channel::<RoleDecision>(1);
+            let (decisions, decided) = mpsc::channel::<Decision>(1);
             let eligible = Arc::new(AtomicBool::new(true));
             state.approvals.insert(
                 key,
@@ -1626,7 +1626,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     eligible: eligible.clone(),
                 },
             );
-            let (updates, mut received) = mpsc::channel::<Vec<RoleApproval>>(1);
+            let (updates, mut received) = mpsc::channel::<Vec<Approval>>(1);
             let session_id = session.session_id.clone();
             let widgets = state.widgets.subscribe();
             tokio::task::spawn_local(async move {
@@ -1636,7 +1636,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     identity,
                 } = &*endpoint;
                 // Approval watches end with their session; nothing reconnects them implicitly.
-                let watched = watch_role_approvals(
+                let watched = watch_approvals(
                     config, pin, identity, &session, stopped, updates, decided, widgets,
                 );
                 let forward = async {
@@ -1677,7 +1677,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
             watch.deciding = Some(access.clone());
             tokio::task::spawn_local(async move {
                 let (receipt, outcome) = oneshot::channel();
-                let decision = RoleDecision {
+                let decision = Decision {
                     approval: *approval,
                     approve,
                     access,

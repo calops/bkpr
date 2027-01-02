@@ -1,4 +1,4 @@
-"""Verify role consent and exact clipboard bytes on a fresh isolated Android device.
+"""Verify role and channel join consent and exact clipboard bytes on a fresh isolated Android device.
 
 Run inside private user/mount/network/PID namespaces with the mobile-android-lab
 shell. Uses real OpenSSH, AndroidKeyStore, ClipboardManager and the native daemon;
@@ -48,11 +48,12 @@ APPROVES = {WRITE_HEADING: COPY_BUTTON, READ_HEADING: SHARE_BUTTON}
 # GPU, an emulator can take over 4 of a clipboard request's 5 seconds to draw its dialog at the usual size.
 SMALL_SCREEN = 720, 1440, 280, 1.0
 USUAL_SCREEN = "clipboard consent within its time limit at 1080 x 2160"
-REFUSE, ROLE, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE, UPGRADE = (
-    "Coordinator refusal", "Coordinator approval", "clipboard write", "allow clipboard read", "deny clipboard read",
+REFUSE, ROLE, REFUSE_JOIN, JOIN, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE, UPGRADE = (
+    "Coordinator refusal", "Coordinator approval", "channel join set aside, then refused", "channel join approval",
+    "clipboard write", "allow clipboard read", "deny clipboard read",
     "notification shade keeps the live pane", "background clipboard cancellation", "resume live pane and type a key",
     "delete a remote and keep the device key", "preserve Slint settings in Rune")
-ROLE_HEADING = "Assign workspace Coordinator?"
+ROLE_HEADING, JOIN_HEADING = "Assign workspace Coordinator?", "Join channel?"
 SHADE_SECONDS = 3  # how long the shade stays open over the pane
 
 
@@ -71,16 +72,17 @@ def mode_selection(args):
     if args.upgrade_only:
         require(upgrade_checks, "--upgrade-only needs --upgrade-from")
         return check_result(args, upgrade_checks, mode="upgrade-only",
-                            skipped=(REFUSE, ROLE, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
+                            skipped=(REFUSE, ROLE, REFUSE_JOIN, JOIN, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
                             not_applicable=not_applicable)
     if args.role_only:
-        return check_result(args, (*upgrade_checks, REFUSE, ROLE), mode="role-only",
+        return check_result(args, (*upgrade_checks, REFUSE, ROLE, REFUSE_JOIN, JOIN), mode="role-only",
                             skipped=(WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
                             not_applicable=not_applicable)
     if args.background_only:
         return check_result(args, (*upgrade_checks, WRITE, ALLOW, BACKGROUND), mode="background-only",
-                            skipped=(REFUSE, ROLE, DENY, SHADE, RESUME, DELETE), not_applicable=not_applicable)
-    return check_result(args, (*upgrade_checks, REFUSE, ROLE, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
+                            skipped=(REFUSE, ROLE, REFUSE_JOIN, JOIN, DENY, SHADE, RESUME, DELETE), not_applicable=not_applicable)
+    return check_result(args, (*upgrade_checks, REFUSE, ROLE, REFUSE_JOIN, JOIN, WRITE, ALLOW, DENY, SHADE, BACKGROUND,
+                               RESUME, DELETE),
                         not_applicable=not_applicable)
 
 
@@ -617,6 +619,64 @@ def decide_role(lab, host, proof):
             "Android consent did not grant the exact authenticated requester")
 
 
+def decide_join(lab, host, proof):
+    """Set one channel join aside with Back, then refuse it once it is asked anew, and approve another; check the members."""
+    user = host.channel_user()
+    workspace_id = host.pane_state()["workspace_id"]
+
+    def channels(method, **fields):
+        return user(method, [{"method": method, **fields}])[0]
+
+    roster = channels("user_roster", workspace_id=workspace_id, channel_id=None, after=None, limit=8)
+    member, = (entry["participant"]["id"] for entry in roster["participants"]
+               if (entry.get("binding") or {}).get("launch_id") == proof["source"]["launch_id"])
+    proof["channel_join"] = {}
+    for approve, name in ((False, "orchard"), (True, "harbor")):
+        channel = channels("create", workspace_id=workspace_id, name=name, membership="explicit", members=[],
+                           settings={"user_wake": "none", "agent_wake": "none", "attention_questions": False,
+                                     "attention_reports": False})["channel"]
+
+        def members():
+            return channels("list_explicit_members", channel_id=channel["id"], after=None, limit=8)["members"]
+
+        def join():
+            return host.agent_request({"method": "channel_join", "channel_id": channel["id"],
+                                       "reason": "Please share fixture history"})
+
+        before = members()
+        pending = join()
+        require(pending["state"] == "pending" and pending["channel_id"] == channel["id"],
+                f"The agent did not get a pending receipt for the exact channel: {pending}")
+        require(before == members() == [], "A pending join changed the members")
+        foreground_control(lab, JOIN_HEADING, text_only=True, save=f"android-join-{name}-consent")
+        foreground_control(lab, name, text_only=True)
+        if not approve:
+            lab.key("BACK")
+            foreground_control(lab, SESSION, save="android-join-set-aside")
+            require(join() == pending, "Back answered the join request")
+            # Leaving the foreground forgets what was set aside, and the request is still open.
+            lab.key("HOME")
+            wait_for(lambda: PACKAGE not in (lab.top_resumed_activity() or PACKAGE), "Android Home did not background Bkpr")
+            lab.launch()
+            foreground_control(lab, JOIN_HEADING, text_only=True, save=f"android-join-{name}-again")
+        tap_foreground(lab, "Allow join" if approve else DENY_BUTTON)
+
+        def settled():
+            reply = join()
+            if reply["state"] == "pending":
+                require(reply == pending, "The join request changed while it waited for its answer")
+                return None
+            return reply
+
+        decision = wait_for(settled, f"the daemon got no answer to the join of #{name}", 30)
+        require(decision == ({"state": "member", "channel_id": channel["id"]} if approve
+                             else {**pending, "state": "denied"}), f"Unexpected join receipt: {decision}")
+        after = members()
+        require(after == ([member] if approve else []), f"The join decision changed the wrong members: {after}")
+        proof["channel_join"]["approved" if approve else "denied"] = {
+            "channel": channel["id"], "request": pending, "decision": decision, "before": before, "after": after}
+
+
 def check_shade(lab, host, proof):
     """Open and close the notification shade over the pane, whose watch must go on throughout."""
     before = pane_views(pane_state(host))
@@ -708,6 +768,7 @@ def exercise(args, root, owned, proof):
 
         if not args.background_only:
             decide_role(lab, host, proof)
+            decide_join(lab, host, proof)
 
         if args.role_only:
             close(lab, host, proof)
@@ -768,13 +829,13 @@ def main():
     only.add_argument("--upgrade-only", action="store_true",
                       help="verify only the Slint-to-Rune upgrade and the preferences it preserves")
     only.add_argument("--role-only", action="store_true",
-                      help="check only that finger taps refuse and approve a Coordinator")
+                      help="check only that finger taps refuse and approve a Coordinator and a channel join")
     only.add_argument("--background-only", action="store_true",
                       help="check that a clipboard request ends when the app goes to the background")
     options.add_argument("--small-screen", action="store_true",
                          help="keep the layout but draw 44%% of the pixels; leaves clipboard timing at the usual size open")
     run(exercise, __doc__, options, select=selection,
-        authority="real SSH, native role approval and OS clipboard; no model services")
+        authority="real SSH, native role and channel join approval and OS clipboard; no model services")
 
 
 if __name__ == "__main__":

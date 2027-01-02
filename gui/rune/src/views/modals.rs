@@ -460,7 +460,9 @@ pub fn consent(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
             false,
             !prompt.busy,
             p,
-            s.closes(BackLayer::Consent),
+            s.on_layer(BackLayer::Consent, |s| {
+                s.act(|model| model.answer_prompt(false));
+            }),
         ));
         buttons.push(pill(
             "consent-affirm",
@@ -488,6 +490,7 @@ pub fn consent(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
         .w_full()
         .gap(12.0)
         .children(line(&prompt.context, 13.0, p.muted))
+        .children((prompt.details.iter()).filter_map(|detail| line(detail, 14.0, p.ink)))
         .children(message)
         .children(
             line(&prompt.error, 13.0, p.error).map(|error| announced(error).key("consent-error")),

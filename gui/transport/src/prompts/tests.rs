@@ -12,7 +12,7 @@ use std::{
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::compat::{FuturesAsyncReadCompatExt as _, TokioAsyncReadCompatExt as _};
 
-fn approval() -> RoleApproval {
+fn approval() -> bkpr_protocol::roles::RoleApproval {
     serde_json::from_value(serde_json::json!({
         "id": "request", "decision_generation": 1,
         "workspace_id": "workspace", "workspace_name": "Workspace", "role": "coordinator",
@@ -28,8 +28,8 @@ async fn retired_role_consent_cannot_dispatch_after_waiting_for_a_stream() {
     for cancel_receipt in [false, true] {
         let source = Arc::new(AtomicBool::new(true));
         let (receipt, result) = oneshot::channel();
-        let decision = RoleDecision {
-            approval: approval(),
+        let decision = Decision {
+            approval: Approval::Role(approval()),
             approve: true,
             access: ConsentAccess::new(source.clone()),
             receipt,
@@ -101,6 +101,7 @@ async fn answer(mux: &mut yamux::Connection<impl AsyncRead + AsyncWrite + Unpin>
                 revision: 1,
                 grants: Vec::new(),
                 approvals: Vec::new(),
+                join_approvals: Vec::new(),
             }),
             Operation::ClientActivate { .. } => {
                 Payload::Control(serde_json::json!({"activated": true}))

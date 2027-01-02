@@ -207,6 +207,15 @@ pub(super) fn write_agent_request(
             let table = g::AgentRequestDisplay::create(builder, request);
             g::AgentRequest::create_agent_request_display(builder, table)
         }
+        AgentRequest::ChannelJoin { channel_id, reason } => {
+            let channel_id = write_channel_identity(builder, channel_id.as_ref(), budget)?;
+            if let Some(reason) = reason {
+                crate::roles::valid_join_reason(reason)?;
+            }
+            let reason = write_optional_text(builder, reason.as_deref(), budget)?;
+            let table = g::AgentRequestChannelJoin::create(builder, channel_id, reason);
+            g::AgentRequest::create_agent_request_channel_join(builder, table)
+        }
     })
 }
 
@@ -352,6 +361,14 @@ pub(super) fn read_agent_request(
                 depth + 1,
             )?),
         },
+        g::AgentRequestRef::AgentRequestChannelJoin(value) => {
+            let channel_id = ChannelId(read_channel_identity(value.channel_id()?, budget)?);
+            let reason = read_optional_text(value.reason()?, budget)?;
+            if let Some(reason) = &reason {
+                crate::roles::valid_join_reason(reason)?;
+            }
+            AgentRequest::ChannelJoin { channel_id, reason }
+        }
     })
 }
 

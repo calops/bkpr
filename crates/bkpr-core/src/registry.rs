@@ -1420,7 +1420,8 @@ impl Registry {
             ChannelRequest::Post { post, .. } if post.acknowledge_reply => caller,
             _ => None,
         };
-        let (response, changed) = self.inner.channels.request_routed(
+        let sent = Instant::now();
+        let (response, changed) = self.inner.channels.request_observed(
             request,
             admit,
             workspace_open,
@@ -1440,6 +1441,7 @@ impl Registry {
                     Ok(guard)
                 },
             },
+            |store, channel| self.settle_admitted_joins(store, channel, sent),
         )?;
         if changed && roster_mutation {
             self.role_roster_changed();

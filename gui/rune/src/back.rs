@@ -289,8 +289,8 @@ impl AppState {
             return false;
         };
         match layer {
-            // A consent is refused, never skipped, so nothing underneath moves.
-            BackLayer::Consent => self.act(|model| model.answer_prompt(false)),
+            // Nothing underneath moves. Only a channel join is set aside rather than refused.
+            BackLayer::Consent => self.act(|model| model.back_from_prompt()),
             BackLayer::Viewer => self.chat(|chat, _| chat.close_image()),
             BackLayer::Widget => self.chat(|chat, _| {
                 chat.widgets.restore();
