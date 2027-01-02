@@ -200,11 +200,21 @@ class Host:
 
     def post_report(self, text):
         """Post a user-attention report to #desk as the authenticated synthetic agent."""
+        self.agent_request("channel_post", channel_id="#desk", intent="report", text=text)
+
+    def agent_request(self, method, **fields):
+        """Change a channel once as the authenticated synthetic agent, and return the backend's complete reply."""
         self.emit("working")
-        request = {"method": "channel_post", "channel_id": "#desk", "intent": "report",
-                   "idempotency_key": f"fixture-{uuid.uuid4().hex}", "text": text}
+        request = {"method": method, "idempotency_key": f"fixture-{uuid.uuid4().hex}", **fields}
         self.fifo.with_name(self.fifo.name + ".post.json").write_text(json.dumps(request))
         self.emit("post")
+        return json.loads(self.fifo.with_name(self.fifo.name + ".posted.json").read_text())
+
+    def end_agent(self):
+        """End the synthetic agent, and with it its launch."""
+        # The actor leaves at a command it does not know.
+        self.fifo.write_text("leave\n")
+        wait_for(lambda: not self.managed(), "the daemon still holds the ended agent")
 
     def prepare_ssh(self, device_key, *, password=None):
         require(not any(Path(path).exists() for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc")),

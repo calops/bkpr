@@ -1,7 +1,7 @@
 //! Posts of the transcript: header, tags, Markdown blocks and attachments.
 
 use super::table::table;
-use super::{hold, save, widget};
+use super::{form, hold, save, widget};
 use crate::app::AppState;
 use crate::chat::{Card, CardContent, Chat, Row, card_key, post_key};
 use crate::fonts::block_line;
@@ -44,10 +44,16 @@ const THUMBNAIL: f32 = 56.0;
 const CARD_OCCURRENCE: i32 = 100_000;
 const CONTENT: &str = "post-content";
 const BLOCKS: &str = "blocks";
+const HEADER: &str = "header";
 
 /// The post's prose and inline content, independent of the author header and dividers.
 pub(super) fn body_path(post: &str) -> String {
     format!("{post}/{CONTENT}/{BLOCKS}")
+}
+
+/// Who wrote the post, at its top.
+pub(super) fn author_path(post: &str) -> String {
+    format!("{post}/{CONTENT}/{HEADER}")
 }
 
 /// What a post reads from the chat besides its own content.
@@ -180,6 +186,8 @@ fn follows(message: &Row, previous: &Row) -> bool {
         && previous.sequence.checked_add(1) == Some(message.sequence)
         && message.coordinator == previous.coordinator
         && message.intent == PostIntent::Note
+        && message.form.is_none()
+        && message.answer.is_none()
         && !message.reply
         && !message.source
         && message.attachments.is_empty()
@@ -243,6 +251,7 @@ impl Context<'_> {
                 )
             })
             .hash(&mut hash);
+        form::hash_view(self.s, self.chat, self.row, &mut hash);
         self.row.coordinator.hash(&mut hash);
         for recipient in &self.row.recipients {
             recipient.hash(&mut hash);
@@ -325,6 +334,17 @@ impl Context<'_> {
                     .child(line.key(BLOCKS)),
             );
         }
+        if let Some(answer) = &self.row.answer {
+            return post.py(4.0).child(form::answer_line(
+                self.chat,
+                self.row,
+                answer,
+                timestamp(self.row, p, self.text_scale),
+                || self.blocks(),
+                p,
+                self.text_scale,
+            ));
+        }
         content = content.py(11.0).gap(5.0);
         if human(self.row) {
             let (_, face, rim) = p.chat_user();
@@ -357,14 +377,11 @@ impl Context<'_> {
         }
         post = post.children(self.recipients());
         if !row.body.is_empty() {
-            post = post.child(
-                col().key(BLOCKS).w_full().children(
-                    row.body
-                        .iter()
-                        .enumerate()
-                        .map(|(index, block)| self.block(index, block)),
-                ),
-            );
+            post = post.child(self.blocks());
+        }
+        if let Some(form) = &row.form {
+            let (s, chat) = (self.s, self.chat);
+            post = post.child(form::card(s, chat, row, form, p, self.text_scale));
         }
         if row.attachments.is_empty() {
             return post;
@@ -390,6 +407,12 @@ impl Context<'_> {
                 ),
             )
             .frame_motion(theme::FEEDBACK),
+        )
+    }
+
+    fn blocks(&self) -> El {
+        col().key(BLOCKS).w_full().children(
+            (self.row.body.iter().enumerate()).map(|(index, block)| self.block(index, block)),
         )
     }
 
@@ -483,7 +506,7 @@ impl Context<'_> {
         }
         if self.width < one_line && (badge.is_some() || clock.is_some()) {
             col()
-                .key("header")
+                .key(HEADER)
                 .w_full()
                 .gap(3.0)
                 .child(header.child(identity))
@@ -500,7 +523,7 @@ impl Context<'_> {
                 )
         } else {
             header
-                .key("header")
+                .key(HEADER)
                 .child(identity.children(badge))
                 .children(clock)
         }
@@ -519,6 +542,8 @@ impl Context<'_> {
         let (row, p) = (self.row, self.p);
         let intent = match row.intent {
             PostIntent::Report => Some(("Report", p.green)),
+            // The card says so itself.
+            PostIntent::Question if row.form.is_some() => None,
             PostIntent::Question => Some(("Question", p.amber)),
             PostIntent::Note => None,
         };

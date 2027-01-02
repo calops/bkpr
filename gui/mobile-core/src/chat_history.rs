@@ -4,8 +4,10 @@ use crate::chat_markdown::{
     AttachmentCaption, ChatAttachment, ChatBlock, InlineText, MentionLabel,
     chat_markdown_with_annotations,
 };
+use crate::chat_questions::local_time;
 use bkpr_foreground_transport::{
-    AuthorIdentity, ChannelEntry, HistoryBound, MessageEntry, MessageRecipient, PostIntent,
+    AnsweredQuestion, AuthorIdentity, ChannelEntry, HistoryBound, MessageEntry, MessageRecipient,
+    PostIntent, QuestionForm, QuestionState, QuestionStatus,
 };
 use bkpr_protocol::channels::{AttachmentDescriptor, Participant, ParticipantId};
 use bkpr_widget_client::is_widget;
@@ -17,6 +19,8 @@ pub const HISTORY_PAGES: usize = 8;
 /// Posts a page takes from live delivery before the next one starts.
 pub const LIVE_PAGE_ROWS: usize = 64;
 const LIVE_PAGE_BYTES: usize = 256 * 1024;
+/// Form states kept for posts that a history read in flight can still bring as they were before.
+const LATE_FORMS: usize = 32;
 
 /// One attachment of a post.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,10 +71,14 @@ pub struct Post<T> {
     /// Who the mentions in `body` name, in body order. Slot `n` is what [`mention_slot`] finds in
     /// the key of a mention.
     pub mentions: Vec<Participant>,
-    /// Markdown blocks.
+    /// Markdown blocks, without the Markdown version of `form`.
     pub body: Vec<ChatBlock<T>>,
     /// Attachments in post order.
     pub attachments: Vec<PostAttachment>,
+    /// The questions it asks.
+    pub form: Option<Box<QuestionForm>>,
+    /// The form it answers. `body` still has the whole answer.
+    pub answer: Option<Box<AnsweredQuestion>>,
 }
 
 const MENTION_KEY: &str = "bkpr-mention:";
@@ -159,10 +167,14 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
         let mention_keys: Vec<_> = (0..message.mention_spans.len())
             .map(|slot| format!("{MENTION_KEY}{slot}"))
             .collect();
+        let text = (message.question_form.as_ref())
+            .and_then(|form| message.text.get(..form.fallback_start as usize))
+            .unwrap_or(&message.text);
         let body = chat_markdown_with_annotations(
-            &message.text,
+            text,
             &projected,
             message.attachment_spans.iter().filter_map(|span| {
+                text.get(span.start as usize..span.end as usize)?;
                 let attachment = attachments
                     .iter()
                     .find(|attachment| attachment.id == span.attachment_id.as_ref())?;
@@ -172,21 +184,19 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                     glyph: Some(attachment.glyph.as_str()),
                 })
             }),
-            (message.mention_spans.iter().zip(&mention_keys)).map(|(span, key)| MentionLabel {
-                range: span.start as usize..span.end as usize,
-                key,
-            }),
+            (message.mention_spans.iter().zip(&mention_keys))
+                .filter(|(span, _)| text.get(span.start as usize..span.end as usize).is_some())
+                .map(|(span, key)| MentionLabel {
+                    range: span.start as usize..span.end as usize,
+                    key,
+                }),
         );
         Self {
             sequence: message.sequence,
             id,
             author: message.author,
             author_identity: message.presentation.author_identity,
-            timestamp: message
-                .presentation
-                .posted_at_ms
-                .and_then(|ms| DateTime::from_timestamp_millis(i64::try_from(ms).ok()?))
-                .map(|time| time.with_timezone(&Local)),
+            timestamp: message.presentation.posted_at_ms.and_then(local_time),
             intent: message.presentation.intent,
             reply: message.presentation.reply_to.is_some(),
             source: message.presentation.has_source,
@@ -199,6 +209,8 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                 .collect(),
             body,
             attachments,
+            form: message.question_form,
+            answer: message.question_answer,
         }
     }
 }
@@ -239,6 +251,8 @@ pub trait PostRows: Default {
     fn extend(&mut self, messages: impl Iterator<Item = MessageEntry>);
     /// Number of posts.
     fn count(&self) -> usize;
+    /// The form of the post with this ID.
+    fn form_mut(&mut self, post: &str) -> Option<&mut QuestionForm>;
 }
 
 impl<T: InlineText> PostRows for Vec<Post<T>> {
@@ -249,6 +263,26 @@ impl<T: InlineText> PostRows for Vec<Post<T>> {
     fn count(&self) -> usize {
         self.len()
     }
+
+    fn form_mut(&mut self, post: &str) -> Option<&mut QuestionForm> {
+        self.iter_mut()
+            .find(|row| row.id == post)?
+            .form
+            .as_deref_mut()
+    }
+}
+
+/// Take `status` unless `form` already has a later one. Returns whether it changed anything.
+fn take_status(form: &mut QuestionForm, status: &QuestionStatus) -> bool {
+    let shown = (&form.state, form.revision, form.author_departed);
+    let read = (&status.state, status.revision, status.author_departed);
+    if status.revision < form.revision || shown == read {
+        return false;
+    }
+    form.state.clone_from(&status.state);
+    form.revision = status.revision;
+    form.author_departed = status.author_departed;
+    true
 }
 
 /// The posts around the reader: contiguous pages, and what exists beyond either end.
@@ -263,6 +297,8 @@ pub struct History<R> {
     /// Whether the channel was read at least once.
     pub loaded: bool,
     live_tail: u64,
+    /// Form states last observed, the latest last.
+    late_forms: VecDeque<(String, QuestionStatus)>,
 }
 
 /// One run of consecutive posts.
@@ -333,7 +369,22 @@ fn message_bytes(message: &MessageEntry) -> usize {
             .iter()
             .map(|span| span.participant.id.as_ref().len() + span.participant.display_name.len())
             .sum::<usize>()
+        // A form or an answer repeats about what its Markdown version has.
         + message.text.len()
+            * if message.question_form.is_some() || message.question_answer.is_some() {
+                2
+            } else {
+                1
+            }
+        + message.question_form.as_ref().map_or(0, |form| match &form.state {
+            QuestionState::Answered { answers, .. } => (answers.values())
+                .flat_map(|answer| {
+                    (answer.selected.iter()).chain(&answer.other).chain(&answer.text)
+                })
+                .map(String::len)
+                .sum(),
+            _ => 0,
+        })
         + message
             .attachments
             .iter()
@@ -376,6 +427,43 @@ impl<R: PostRows> History<R> {
         self.pages.back().map_or(0, |page| page.last)
     }
 
+    /// Take a form state of the post with this ID, which may not be retained. Returns whether a
+    /// shown post changed.
+    pub fn observe_form(&mut self, post: &str, status: QuestionStatus) -> bool {
+        let changed = (self.pages.iter_mut())
+            .find_map(|page| page.rows.form_mut(post))
+            .is_some_and(|form| take_status(form, &status));
+        let known = self.late_forms.iter().position(|(id, _)| id == post);
+        if let Some(index) = known {
+            if self.late_forms[index].1.revision > status.revision {
+                return changed;
+            }
+            self.late_forms.remove(index);
+        } else if self.late_forms.len() == LATE_FORMS {
+            self.late_forms.pop_front();
+        }
+        self.late_forms.push_back((post.to_owned(), status));
+        changed
+    }
+
+    /// Bring the forms of `messages` and those of the posts shown already to the same state,
+    /// whichever was read later.
+    fn level_forms(&mut self, messages: &mut [MessageEntry]) {
+        for message in messages {
+            let Some((form, id)) = (message.question_form.as_deref_mut())
+                .zip(message.presentation.id.as_ref().map(AsRef::<str>::as_ref))
+            else {
+                continue;
+            };
+            if let Some((_, late)) = self.late_forms.iter().find(|(post, _)| post == id) {
+                take_status(form, late);
+            }
+            if let Some(shown) = (self.pages.iter_mut()).find_map(|page| page.rows.form_mut(id)) {
+                take_status(shown, &form.clone().into());
+            }
+        }
+    }
+
     fn observe_live(&mut self, messages: &[MessageEntry]) {
         if let Some(message) = messages.last() {
             self.live_tail = self.live_tail.max(message.sequence);
@@ -385,10 +473,11 @@ impl<R: PostRows> History<R> {
     /// Take posts from the watch. `follows` is whether the reader is at the latest post.
     pub fn apply_live(
         &mut self,
-        messages: Vec<MessageEntry>,
+        mut messages: Vec<MessageEntry>,
         batch: LiveBatch,
         follows: bool,
     ) -> LiveChange {
+        self.level_forms(&mut messages);
         self.observe_live(&messages);
         let last = self.last();
         let start = messages.partition_point(|message| message.sequence <= last);
@@ -449,7 +538,8 @@ impl<R: PostRows> History<R> {
     }
 
     /// Add the page before the window. Returns whether posts were inserted above the reader.
-    pub fn prepend(&mut self, messages: Vec<MessageEntry>, older: Option<u64>) -> bool {
+    pub fn prepend(&mut self, mut messages: Vec<MessageEntry>, older: Option<u64>) -> bool {
+        self.level_forms(&mut messages);
         self.older = older;
         let Some(page) = Page::new(messages) else {
             return false;
@@ -463,7 +553,8 @@ impl<R: PostRows> History<R> {
     }
 
     /// Take the latest page, replacing the window when it does not connect.
-    pub fn latest(&mut self, messages: Vec<MessageEntry>, older: Option<u64>) {
+    pub fn latest(&mut self, mut messages: Vec<MessageEntry>, older: Option<u64>) {
+        self.level_forms(&mut messages);
         self.loaded = true;
         if messages.is_empty() {
             self.live_tail = 0;
@@ -491,7 +582,8 @@ impl<R: PostRows> History<R> {
     }
 
     /// Replace the window with the page around a chosen post.
-    pub fn jump(&mut self, messages: Vec<MessageEntry>, older: Option<u64>, next_after: bool) {
+    pub fn jump(&mut self, mut messages: Vec<MessageEntry>, older: Option<u64>, next_after: bool) {
+        self.level_forms(&mut messages);
         self.loaded = true;
         self.pages.clear();
         self.older = older;
@@ -531,6 +623,7 @@ impl<R: PostRows> History<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bkpr_foreground_transport::{MessageId, QuestionState};
     use std::{cell::RefCell, rc::Rc};
 
     #[test]
@@ -541,6 +634,7 @@ mod tests {
             name: name.into(),
             direct,
             can_post: true,
+            open_questions: None,
         };
         let mut channels = [
             entry("1", "#events", true),
@@ -569,6 +663,10 @@ mod tests {
         fn count(&self) -> usize {
             self.0.borrow().len()
         }
+
+        fn form_mut(&mut self, _: &str) -> Option<&mut QuestionForm> {
+            None
+        }
     }
 
     fn messages(sequences: std::ops::RangeInclusive<u64>) -> Vec<MessageEntry> {
@@ -581,6 +679,8 @@ mod tests {
                 attachments: Vec::new(),
                 attachment_spans: Vec::new(),
                 mention_spans: Vec::new(),
+                question_form: None,
+                question_answer: None,
             })
             .collect()
     }
@@ -655,6 +755,74 @@ mod tests {
         assert_eq!(bodies(&history), vec![2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(2)));
         assert_eq!(history.bound(1), None);
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Plain(String);
+
+    impl InlineText for Plain {
+        fn plain(text: &str) -> Self {
+            Self(text.into())
+        }
+
+        fn from_markdown(source: &str) -> Option<Self> {
+            Some(Self::plain(source))
+        }
+    }
+
+    type Posts = History<Vec<Post<Plain>>>;
+
+    /// Post 5, which asks something, in a state of `revision`.
+    fn asking(state: QuestionState, revision: u64) -> Vec<MessageEntry> {
+        let mut posts = messages(5..=5);
+        posts[0].text = "Before.\n\n**Ready?**".into();
+        posts[0].presentation.id = Some(MessageId("question".into()));
+        posts[0].question_form = Some(Box::new(QuestionForm {
+            questions: Vec::new(),
+            fallback_start: "Before.\n\n".len() as u32,
+            state,
+            revision,
+            author_departed: false,
+        }));
+        posts
+    }
+
+    fn dismissed(revision: u64) -> QuestionStatus {
+        QuestionStatus {
+            state: QuestionState::Dismissed { at_ms: 1 },
+            revision,
+            author_departed: false,
+        }
+    }
+
+    fn revision(history: &Posts) -> u64 {
+        let mut posts = history.pages.iter().flat_map(|page| &page.rows);
+        let post = posts.find(|post| post.id == "question").expect("post");
+        post.form.as_ref().expect("form").revision
+    }
+
+    #[test]
+    fn a_post_with_a_form_leaves_out_its_markdown_version() {
+        let asked = Post::<Plain>::from(asking(QuestionState::Open, 1).remove(0));
+        let said: Vec<_> = (asked.body.iter()).map(|block| &block.text.0).collect();
+        assert!(said.iter().any(|text| text.contains("Before.")));
+        assert!(!said.iter().any(|text| text.contains("Ready?")));
+    }
+
+    #[test]
+    fn a_form_keeps_its_latest_state_whatever_order_reads_arrive_in() {
+        let mut history = Posts::default();
+        // The change arrives before the page that was read earlier.
+        assert!(!history.observe_form("question", dismissed(3)));
+        history.latest(asking(QuestionState::Open, 2), None);
+        assert_eq!(revision(&history), 3);
+        history.latest(asking(QuestionState::Open, 2), None);
+        assert_eq!(revision(&history), 3);
+        assert!(!history.observe_form("question", dismissed(2)));
+        assert_eq!(revision(&history), 3);
+        // A later read of the page brings a later state.
+        history.latest(asking(QuestionState::Dismissed { at_ms: 4 }, 4), None);
+        assert_eq!(revision(&history), 4);
     }
 
     #[test]

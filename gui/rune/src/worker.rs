@@ -20,14 +20,15 @@ use bkpr_foreground_transport::{
     AttachmentDescriptor, AttachmentId, AuthorityChanged, ChannelUpdate, ChannelWatchUpdates,
     ClipboardDecision, ClipboardPending, ClipboardResponse, ClipboardSender, ConsentAccess,
     CreationOutcome, DownloadedAttachment, Endpoint, HostProfile, MAX_ATTACHMENT_BYTES,
-    PaneInputOutcome, PaneInputSender, PaneScene, PostOutcome, RoleApproval, RoleDecision,
-    SessionListFailed, SessionRefused, Size, SshPasswordAvailable, UsageView, UserIdentity,
-    clipboard_channel, create_agent, create_shell, discover_host_key,
+    PaneInputOutcome, PaneInputSender, PaneScene, PostOutcome, QuestionOutcome, RoleApproval,
+    RoleDecision, SessionListFailed, SessionRefused, Size, SshPasswordAvailable, UsageView,
+    UserIdentity, clipboard_channel, create_agent, create_shell, discover_host_key,
     download_attachment_with_progress, enroll_ssh_key, find_workspace_channel, list_existing_panes,
     list_existing_sessions, list_managed_harnesses, list_workspace_channels, new_post_key,
     pane_input_channel, post_channel, read_attachment, read_attachment_preview,
-    read_channel_history, read_channel_roster, upload_channel_file, watch_channel,
-    watch_existing_with_input, watch_role_approvals, watch_usage,
+    read_channel_history, read_channel_roster, read_question_form, resolve_question,
+    upload_channel_file, watch_channel, watch_existing_with_input, watch_role_approvals,
+    watch_usage,
 };
 use bkpr_mobile_core::chat_draft::PostRequest;
 use bkpr_mobile_core::chat_images::{
@@ -1023,6 +1024,8 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
         | Command::ChannelMembers { at, .. }
         | Command::Upload { at, .. }
         | Command::Post { at, .. }
+        | Command::ResolveQuestion { at, .. }
+        | Command::CheckQuestion { at, .. }
         | Command::Image { at, .. }
         | Command::Script { at, .. }
         | Command::Save { at, .. } => Some(at.remote.clone()),
@@ -1416,21 +1419,34 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 ));
             });
         }
-        Command::WatchChannel { at, generation } => {
+        Command::WatchChannel {
+            at,
+            generation,
+            retained,
+        } => {
             state.stop_chat();
             let (stop, stopped) = watch::channel(false);
             state.channel = Some((at.remote, stop));
             let (transcript, mut received) = mpsc::channel::<ChannelUpdate>(1);
             let (roster, mut roster_changed) = watch::channel(());
+            let (channels, mut channels_changed) = watch::channel(None);
             let forward = sink.clone();
             tokio::task::spawn_local(async move {
                 let mut roster_open = true;
+                let mut channels_open = true;
                 loop {
                     tokio::select! {
                         changed = roster_changed.changed(), if roster_open => {
                             roster_open = changed.is_ok();
                             if roster_open {
                                 forward(Event::ChannelRoster(generation));
+                            }
+                        }
+                        changed = channels_changed.changed(), if channels_open => {
+                            channels_open = changed.is_ok();
+                            if channels_open {
+                                let channels = channels_changed.borrow_and_update().clone();
+                                forward(Event::WorkspaceChannels(generation, channels));
                             }
                         }
                         update = received.recv() => {
@@ -1452,8 +1468,13 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     identity,
                     &at.session,
                     &at.channel,
+                    retained,
                     stopped,
-                    ChannelWatchUpdates { transcript, roster },
+                    ChannelWatchUpdates {
+                        transcript,
+                        roster,
+                        channels,
+                    },
                 )
                 .await;
                 sink(Event::ChannelEnded(
@@ -1545,6 +1566,54 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     remote: at.remote,
                     request,
                     outcome,
+                });
+            });
+        }
+        Command::ResolveQuestion {
+            at,
+            request,
+            post,
+            decision,
+            key,
+            cancel,
+        } => {
+            tokio::task::spawn_local(async move {
+                let outcome = resolve_question(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &at.session,
+                    &at.channel,
+                    &post,
+                    decision,
+                    key,
+                    DEADLINE,
+                    cancel.cancelled(),
+                )
+                .await;
+                sink(Event::QuestionResolved {
+                    remote: at.remote,
+                    request,
+                    outcome,
+                });
+            });
+        }
+        Command::CheckQuestion { at, request, post } => {
+            tokio::task::spawn_local(async move {
+                let result = read_question_form(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &at.session,
+                    &at.channel,
+                    &post,
+                    DEADLINE,
+                )
+                .await;
+                sink(Event::QuestionChecked {
+                    remote: at.remote,
+                    request,
+                    result: result.map_err(|error| fault(&error)),
                 });
             });
         }
@@ -2089,6 +2158,16 @@ fn not_connected(command: Command, sink: &Sink) {
             remote: at.remote,
             request,
             outcome: PostOutcome::Rejected(fault.message),
+        }),
+        Command::ResolveQuestion { at, request, .. } => sink(Event::QuestionResolved {
+            remote: at.remote,
+            request,
+            outcome: QuestionOutcome::Rejected(fault.message),
+        }),
+        Command::CheckQuestion { at, request, .. } => sink(Event::QuestionChecked {
+            remote: at.remote,
+            request,
+            result: Err(fault),
         }),
         Command::Image { key, attempt, .. } => sink(Event::Image(
             key,

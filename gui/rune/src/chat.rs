@@ -8,7 +8,8 @@ use crate::markdown::Rich;
 use crate::model::{ChannelRef, Command, Event, Fault, FaultKind, Occurrence, UploadSource};
 use bkpr_foreground_transport::{
     AttachmentDescriptor, ChannelEntry, ChannelId, ChannelRosterEntry, ChannelUpdate, HistoryBound,
-    MessageEntry, PostOutcome, SessionInfo,
+    MessageEntry, MessageId, OpenQuestions, PostOutcome, Question, QuestionDecision, QuestionForm,
+    QuestionOutcome, QuestionStatus, SessionInfo, new_post_key,
 };
 use bkpr_mobile_core::chat_draft::{Composer, Draft, Phase, Selection, Target, UploadCompletion};
 use bkpr_mobile_core::chat_history::{LiveBatch, LiveChange, Post, PostAttachment};
@@ -16,6 +17,7 @@ use bkpr_mobile_core::chat_images::{
     Cancellation, ImageState, Key, LoadError, StartRequest, Store, source_limit_status,
 };
 use bkpr_mobile_core::chat_markdown::ChatBlockKind;
+use bkpr_mobile_core::chat_questions::{self, Blocked, Choice, FormDraft, FormPhase};
 use bkpr_mobile_core::chat_reader::{
     self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, Visits,
     WatchState,
@@ -25,7 +27,7 @@ use bkpr_protocol::channels::{ParticipantId, ParticipantKind};
 use bkpr_widget_client::Support;
 use rune::{FileHandle, Pixels, TextEdit};
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -155,6 +157,13 @@ pub enum Scroll {
     To(f32),
     /// Bring the element with this key into view.
     Reveal(String),
+    /// Bring the form of a post into view, and who asked with it where both fit.
+    Form {
+        /// Message ID.
+        post: String,
+        /// The post's place in the channel.
+        sequence: u64,
+    },
 }
 
 /// The attachment card whose lower part is open.
@@ -222,6 +231,15 @@ struct Upload {
 struct PostAttempt {
     request: Occurrence,
     cancel: CancelOnDrop,
+}
+
+/// One attempt to answer or dismiss a form, or the read that finds out what became of it.
+struct FormAttempt {
+    request: Occurrence,
+    at: ChannelRef,
+    post: MessageId,
+    /// Dispatch can still be stopped by this, while nothing reads the form yet.
+    cancel: Option<CancelOnDrop>,
 }
 
 /// Cancels work when what waits for it goes, whichever way that happens.
@@ -392,6 +410,12 @@ pub struct Chat {
     /// An upload staged while disconnected, for when the channel is live again.
     waiting: Option<Command>,
     post: Option<PostAttempt>,
+    /// Attempts at forms whose outcome is awaited. Like `post` they outlive the visit.
+    attempts: Vec<FormAttempt>,
+    /// The answer, by message ID, whose form the chat looks for.
+    seeking: Option<String>,
+    /// Answers whose form could not be reached, by message ID. They show their own details.
+    unreachable: HashSet<String>,
     download: Option<Download>,
     /// Bound and last shown post of the history read in flight, `history_request`.
     reading: Option<(HistoryBound, u64)>,
@@ -433,6 +457,9 @@ impl Chat {
             upload: None,
             waiting: None,
             post: None,
+            attempts: Vec::new(),
+            seeking: None,
+            unreachable: HashSet::new(),
             download: None,
             reading: None,
             listing: None,
@@ -684,7 +711,7 @@ impl Chat {
             .find(|attachment| attachment.id == id)
     }
 
-    fn channel_ref(&self) -> Option<ChannelRef> {
+    pub(crate) fn channel_ref(&self) -> Option<ChannelRef> {
         Some(ChannelRef {
             remote: self.place.remote.clone(),
             session: self.place.session.clone(),
@@ -716,6 +743,7 @@ impl Chat {
         self.composer.cancel_uploading(None);
         let composer = std::mem::take(&mut self.composer);
         let post = self.post.take();
+        let attempts = std::mem::take(&mut self.attempts);
         let mut visits = std::mem::take(&mut self.visits);
         let visited = self.reader.take_visited();
         visits.keep(
@@ -727,6 +755,7 @@ impl Chat {
         *self = Self {
             password_visit: self.password_visit,
             post,
+            attempts,
             visits,
             reader: Reader::returning(visited),
             ..Self::new(place, composer)
@@ -752,6 +781,7 @@ impl Chat {
         self.expanded.clear();
         self.end_refusal_message();
         self.notice = None;
+        self.forget_seek();
         if self.reader.channels.is_some() {
             self.reader.retain();
         } else {
@@ -903,6 +933,7 @@ impl Chat {
         self.viewer = None;
         self.expanded.clear();
         self.dismiss();
+        self.forget_seek();
         self.reader.images.clear();
         self.position = restored.unwrap_or_default();
         self.scroll = Some(self.saved_scroll());
@@ -917,7 +948,18 @@ impl Chat {
         self.reader.watch = WatchState::Opening;
         self.watch_generation = generation;
         self.forget_members();
-        vec![Command::WatchChannel { at, generation }]
+        // Nothing was delivered about these since they were read.
+        let retained = (self.rows())
+            .filter(|row| {
+                (row.form.as_ref()).is_some_and(|form| chat_questions::answerable(&form.state))
+            })
+            .map(|row| MessageId(row.id.clone()))
+            .collect();
+        vec![Command::WatchChannel {
+            at,
+            generation,
+            retained,
+        }]
     }
 
     /// The watch of the open channel, or zero while there is none. Every watch has its own.
@@ -1039,18 +1081,29 @@ impl Chat {
     }
 
     fn advance_target(&mut self) -> Vec<Command> {
+        let commands = self.approach_target();
+        self.settle_seek();
+        commands
+    }
+
+    fn approach_target(&mut self) -> Vec<Command> {
         match self
             .reader
             .advance_target(|rows, id| rows.iter().any(|row| row.id == id))
         {
             TargetStep::Found(target) => {
-                let sequence = self
-                    .rows()
-                    .find(|row| row.id == target.message_id)
-                    .map(|row| row.sequence);
-                if let Some(sequence) = sequence {
+                let found = (self.rows().find(|row| row.id == target.message_id)).map(|row| {
+                    let sequence = row.sequence;
+                    if row.form.is_some() {
+                        let post = row.id.clone();
+                        Scroll::Form { post, sequence }
+                    } else {
+                        Scroll::Reveal(post_key(sequence))
+                    }
+                });
+                if let Some(found) = found {
                     self.position.follows = false;
-                    self.scroll = Some(Scroll::Reveal(post_key(sequence)));
+                    self.scroll = Some(found);
                 }
                 Vec::new()
             }
@@ -1238,6 +1291,9 @@ impl Chat {
         if let Some(post) = &self.post {
             post.cancel.0.cancel();
         }
+        for cancel in self.attempts.iter().flat_map(|attempt| &attempt.cancel) {
+            cancel.0.cancel();
+        }
     }
 
     /// Settle the draft only with the receipt of its own submission.
@@ -1276,6 +1332,378 @@ impl Chat {
         }
     }
 
+    // ---- questions --------------------------------------------------------------------------
+
+    /// The selected channel, where a form's answers are kept even if it accepts no posts.
+    fn form_target(&self) -> Option<Target<'_>> {
+        (self.reader.selected.as_ref()).map(|channel| Target::new(&self.place.session, channel))
+    }
+
+    fn form(&self, post: &str) -> Option<&QuestionForm> {
+        self.rows().find(|row| row.id == post)?.form.as_deref()
+    }
+
+    /// What is filled into the form of a shown post.
+    pub fn form_draft(&self, post: &str) -> Option<&FormDraft> {
+        self.composer.forms.draft(self.form_target()?, post)
+    }
+
+    /// Whether what is filled into the form of a shown post may change.
+    pub fn may_fill(&self, post: &str) -> bool {
+        self.writable() && self.form_draft(post).is_none_or(FormDraft::editable)
+    }
+
+    /// Whether that form can be answered or dismissed now.
+    pub fn may_resolve(&self, post: &str) -> bool {
+        self.live() && self.may_fill(post)
+    }
+
+    /// Whether the form of this answer could not be reached.
+    pub fn is_unreachable(&self, answer: &str) -> bool {
+        self.unreachable.contains(answer)
+    }
+
+    /// The forms waiting in the selected channel, if it still takes answers.
+    pub fn open_questions(&self) -> Option<&OpenQuestions> {
+        self.reader.open_questions(self.reader.selected.as_ref()?)
+    }
+
+    /// Select or deselect a choice in the form of a shown post.
+    pub fn choose_answer(&mut self, post: &str, question: &str, choice: &Choice) {
+        self.edit_form(post, question, |forms, target, question| {
+            forms.choose(target, post, question, choice);
+        });
+    }
+
+    fn edit_form(
+        &mut self,
+        post: &str,
+        question: &str,
+        edit: impl FnOnce(&mut chat_questions::Forms, Target<'_>, &Question),
+    ) {
+        if !self.may_fill(post) {
+            return;
+        }
+        let Some(target) = (self.reader.selected.as_ref())
+            .map(|channel| Target::new(&self.place.session, channel))
+        else {
+            return;
+        };
+        let mut posts = self.reader.history.pages.iter().flat_map(|page| &page.rows);
+        let asked = posts.find(|row| row.id == post).and_then(|row| {
+            let mut questions = row.form.as_ref()?.questions.iter();
+            questions.find(|asked| asked.id == question)
+        });
+        if let Some(asked) = asked {
+            edit(&mut self.composer.forms, target, asked);
+        }
+    }
+
+    /// Take the text typed for a question of a shown post.
+    pub fn write_answer(&mut self, post: &str, question: &str, text: &str) {
+        self.edit_form(post, question, |forms, target, question| {
+            forms.write(target, post, &question.id, text);
+        });
+    }
+
+    /// Show the controls of a dismissed form, or put them away.
+    pub fn reopen_form(&mut self, post: &str, open: bool) {
+        if let Some(target) =
+            (self.reader.selected.as_ref()).map(|channel| Target::new(&self.place.session, channel))
+        {
+            self.composer.forms.reopen(target, post, open);
+        }
+    }
+
+    /// Send what is filled into the form of a shown post, if it is complete.
+    pub fn answer_form(&mut self, post: &str) -> Vec<Command> {
+        let Some(form) = self.form(post) else {
+            return Vec::new();
+        };
+        match chat_questions::answers(form, self.form_draft(post)) {
+            Ok(answers) => self.resolve_form(post, QuestionDecision::Answer(answers)),
+            Err(Blocked::Incomplete | Blocked::Refused(_)) => Vec::new(),
+        }
+    }
+
+    /// Answer a form that only asks for yes or no.
+    pub fn answer_now(&mut self, post: &str, label: &str) -> Vec<Command> {
+        if !self.may_resolve(post) {
+            return Vec::new();
+        }
+        let Some(question) = (self.form(post))
+            .and_then(chat_questions::sole_yes_no)
+            .map(|question| question.id.clone())
+        else {
+            return Vec::new();
+        };
+        let choice = Choice::Option(label.to_owned());
+        let chosen = (self.form_draft(post))
+            .and_then(|draft| draft.field(&question))
+            .is_some_and(|field| field.has(&choice));
+        if !chosen {
+            self.choose_answer(post, &question, &choice);
+        }
+        self.answer_form(post)
+    }
+
+    /// Dismiss the form of a shown post.
+    pub fn dismiss_form(&mut self, post: &str) -> Vec<Command> {
+        self.resolve_form(post, QuestionDecision::Dismiss)
+    }
+
+    fn resolve_form(&mut self, post: &str, decision: QuestionDecision) -> Vec<Command> {
+        if !self.may_resolve(post)
+            || !(self.form(post)).is_some_and(|form| chat_questions::answerable(&form.state))
+        {
+            return Vec::new();
+        }
+        let Some(at) = self.channel_ref() else {
+            return Vec::new();
+        };
+        let target = Target::new(&at.session, &at.channel);
+        let key = match new_post_key() {
+            Ok(key) => key,
+            Err(error) => {
+                self.notify(format!("Not sent: {error:#}"));
+                return Vec::new();
+            }
+        };
+        let Some(key) = (self.composer.forms).begin(target, post, &decision, key) else {
+            return Vec::new();
+        };
+        let (request, cancel) = (Occurrence::fresh(), Cancellation::new());
+        let post = MessageId(post.to_owned());
+        self.attempts.push(FormAttempt {
+            request,
+            at: at.clone(),
+            post: post.clone(),
+            cancel: Some(CancelOnDrop(cancel.clone())),
+        });
+        vec![Command::ResolveQuestion {
+            at,
+            request,
+            post,
+            decision,
+            key,
+            cancel,
+        }]
+    }
+
+    /// Find out what became of an attempt at the form of a shown post.
+    pub fn check_form(&mut self, post: &str) -> Vec<Command> {
+        let unknown = (self.form_draft(post)).is_some_and(|it| it.phase == FormPhase::Unknown);
+        match self.channel_ref().filter(|_| unknown && self.live()) {
+            Some(at) => self.check(at, MessageId(post.to_owned())),
+            None => Vec::new(),
+        }
+    }
+
+    fn check(&mut self, at: ChannelRef, post: MessageId) -> Vec<Command> {
+        let request = Occurrence::fresh();
+        self.set_phase(&at, &post, FormPhase::Checking);
+        self.attempts.push(FormAttempt {
+            request,
+            at: at.clone(),
+            post: post.clone(),
+            cancel: None,
+        });
+        vec![Command::CheckQuestion { at, request, post }]
+    }
+
+    fn set_phase(&mut self, at: &ChannelRef, post: &MessageId, phase: FormPhase) {
+        let target = Target::new(&at.session, &at.channel);
+        if let Some(draft) = self.composer.forms.draft_mut(target, post.as_ref()) {
+            draft.phase = phase;
+        }
+    }
+
+    /// The post whose form `event` may change.
+    pub(crate) fn form_of(&self, event: &Event) -> Option<MessageId> {
+        let tried = |request: &Occurrence| {
+            let mut attempts = self.attempts.iter();
+            let attempt = attempts.find(|attempt| attempt.request == *request)?;
+            Some(attempt.post.clone())
+        };
+        match event {
+            Event::Channel(_, ChannelUpdate::Form(post, _)) => Some(post.clone()),
+            Event::QuestionResolved { request, .. } | Event::QuestionChecked { request, .. } => {
+                tried(request)
+            }
+            _ => None,
+        }
+    }
+
+    fn take_attempt(&mut self, request: Occurrence) -> Option<(ChannelRef, MessageId)> {
+        let index = (self.attempts.iter()).position(|attempt| attempt.request == request)?;
+        let attempt = self.attempts.swap_remove(index);
+        Some((attempt.at, attempt.post))
+    }
+
+    /// Take which channels of the workspace accept posts now. What is written for one that stopped
+    /// is kept.
+    fn follow_posting(&mut self, can_post: &HashMap<ChannelId, bool>) {
+        let stops = (self.reader.selected.as_ref())
+            .is_some_and(|channel| channel.can_post && can_post.get(&channel.id) == Some(&false));
+        if stops {
+            self.finish_word();
+        }
+        for channel in self.reader.entries_mut() {
+            if let Some(can_post) = can_post.get(&channel.id) {
+                channel.can_post = *can_post;
+            }
+        }
+    }
+
+    /// Settle a form only with the receipt of its own attempt. Without one, read the form before
+    /// anything else may be sent.
+    pub fn resolved(&mut self, request: Occurrence, outcome: QuestionOutcome) -> Vec<Command> {
+        let Some((at, post)) = self.take_attempt(request) else {
+            return Vec::new();
+        };
+        let phase = match outcome {
+            QuestionOutcome::Resolved {
+                accepted,
+                woken,
+                status,
+            } => {
+                let unnoticed = chat_questions::unnoticed(accepted, woken, &status);
+                self.observe_form(&at, post, status, true);
+                if let Some(unnoticed) = unnoticed {
+                    self.toast = Some(unnoticed.into());
+                }
+                return Vec::new();
+            }
+            QuestionOutcome::Rejected(error) => FormPhase::Failed(error),
+            QuestionOutcome::CannotPost(_) => {
+                self.follow_posting(&HashMap::from([(at.channel.id.clone(), false)]));
+                FormPhase::Failed("this channel is now read-only.".into())
+            }
+            QuestionOutcome::AuthorityChanged(error) => {
+                self.authority_lost = true;
+                FormPhase::Failed(error)
+            }
+            QuestionOutcome::Unknown(_) if self.live() => return self.check(at, post),
+            QuestionOutcome::Unknown(_) => FormPhase::Unknown,
+        };
+        self.set_phase(&at, &post, phase);
+        Vec::new()
+    }
+
+    /// Take the state read after an attempt with an unknown outcome.
+    pub fn checked(&mut self, request: Occurrence, result: Result<Option<QuestionStatus>, Fault>) {
+        let Some((at, post)) = self.take_attempt(request) else {
+            return;
+        };
+        match result {
+            Ok(Some(status)) => self.observe_form(&at, post, status, true),
+            Ok(None) => self.set_phase(&at, &post, FormPhase::Unknown),
+            Err(fault) => {
+                self.retires(&fault);
+                self.set_phase(&at, &post, FormPhase::Unknown);
+            }
+        }
+    }
+
+    fn observe_form(
+        &mut self,
+        at: &ChannelRef,
+        post: MessageId,
+        status: QuestionStatus,
+        conclusive: bool,
+    ) {
+        let target = Target::new(&at.session, &at.channel);
+        let told = (self.composer.forms).observe(target, post.as_ref(), &status, conclusive);
+        if let Some(told) = told {
+            self.toast = Some(told.into());
+        }
+        if self.form_target() == Some(target) {
+            self.reader.history.observe_form(post.as_ref(), status);
+        }
+    }
+
+    /// Bring drafts up to the states that came with posts.
+    fn follow_forms(&mut self) {
+        let Some(at) = self.channel_ref() else {
+            return;
+        };
+        let target = Target::new(&at.session, &at.channel);
+        for post in self.composer.forms.drafted(target) {
+            if let Some(status) = self.form(&post).map(|form| form.clone().into()) {
+                self.observe_form(&at, MessageId(post), status, false);
+            }
+        }
+    }
+
+    /// Show the form that a shown answer belongs to, reading the history around it if needed.
+    pub fn find_question(&mut self, answer: &str) -> Vec<Command> {
+        let Some((post, sequence)) = (self.rows().find(|row| row.id == answer))
+            .and_then(|row| row.answer.as_ref())
+            .map(|answer| (answer.question.clone(), answer.question_sequence))
+        else {
+            return Vec::new();
+        };
+        self.seek(post, sequence, Some(answer.to_owned()))
+    }
+
+    /// Whether the oldest waiting form can be shown now.
+    pub fn may_find_open_question(&self) -> bool {
+        (self.open_questions())
+            .is_some_and(|open| self.live() || self.form(open.oldest.as_ref()).is_some())
+    }
+
+    /// Show the oldest form waiting in the selected channel.
+    pub fn find_open_question(&mut self) -> Vec<Command> {
+        if !self.may_find_open_question() {
+            return Vec::new();
+        }
+        let oldest = self.open_questions();
+        match oldest.map(|open| (open.oldest.clone(), open.oldest_sequence)) {
+            Some((post, sequence)) => self.seek(post, sequence, None),
+            None => Vec::new(),
+        }
+    }
+
+    fn seek(&mut self, post: MessageId, sequence: u64, answer: Option<String>) -> Vec<Command> {
+        let Some(channel) = &self.reader.selected else {
+            return Vec::new();
+        };
+        let target = ChatTarget {
+            channel_id: channel.id.0.clone(),
+            message_id: post.0,
+            sequence,
+        };
+        self.seeking = None;
+        if !self.live() && !self.rows().any(|row| row.id == target.message_id) {
+            self.unreachable.extend(answer);
+            return Vec::new();
+        }
+        self.reader.seek(target);
+        self.seeking = answer;
+        self.advance_target()
+    }
+
+    /// Record what became of looking for the form of an answer. The answer itself reports a
+    /// failure, and the chat nothing more.
+    fn settle_seek(&mut self) {
+        if self.seeking.is_none() {
+            return;
+        }
+        if self.reader.target_failed() {
+            self.reader.abandon_target();
+            self.unreachable.extend(self.seeking.take());
+        } else if self.reader.message_target.is_none()
+            && let Some(answer) = self.seeking.take()
+        {
+            self.unreachable.remove(&answer);
+        }
+    }
+
+    fn forget_seek(&mut self) {
+        self.seeking = None;
+        self.unreachable.clear();
+    }
+
     fn append_receipt(&mut self, message: MessageEntry) {
         let history = &self.reader.history;
         if !history.loaded
@@ -1305,14 +1733,7 @@ impl Chat {
             return;
         };
         let session = &self.place.session;
-        let pages = self.reader.channels.iter_mut().flat_map(|channels| {
-            channels
-                .recent
-                .iter_mut()
-                .chain(&mut channels.first.channels)
-                .chain(channels.page.iter_mut().flat_map(|page| &mut page.channels))
-        });
-        for channel in pages.chain(&mut self.reader.selected) {
+        for channel in self.reader.entries_mut() {
             if Target::new(session, channel) == denied.target() {
                 channel.can_post = false;
             }
@@ -1843,6 +2264,13 @@ impl Chat {
                 }
             }
             Event::Channel(watch, update) if watch == self.watch_generation => self.updated(update),
+            Event::WorkspaceChannels(watch, channels) if watch == self.watch_generation => {
+                if let Some(channels) = &channels {
+                    self.follow_posting(&channels.can_post);
+                }
+                self.reader.open_forms = channels.map(|channels| channels.open_forms);
+                Vec::new()
+            }
             Event::ChannelRoster(watch) if watch == self.watch_generation => {
                 self.members.roster = Roster::Unread;
                 self.read_members(self.retained_need_member_names())
@@ -1891,6 +2319,7 @@ impl Chat {
                 } else {
                     false
                 };
+                self.follow_forms();
                 let mut commands = self.advance_target();
                 commands.extend(self.read_members(needed));
                 commands
@@ -1949,8 +2378,20 @@ impl Chat {
                 let wanted = self.reader.images.start_wanted();
                 let mut commands = self.load_images(wanted);
                 commands.extend(self.start_waiting());
+                if let Some(at) = self.channel_ref() {
+                    let target = Target::new(&at.session, &at.channel);
+                    for post in self.composer.forms.unknown(target) {
+                        commands.extend(self.check(at.clone(), MessageId(post)));
+                    }
+                }
                 commands.extend(self.read_members(self.retained_need_member_names()));
                 return commands;
+            }
+            ChannelUpdate::Form(post, status) => {
+                if let Some(at) = self.channel_ref() {
+                    self.observe_form(&at, post, status, false);
+                }
+                return Vec::new();
             }
             ChannelUpdate::Closed => {
                 self.closed();
@@ -1965,6 +2406,7 @@ impl Chat {
             self.window_changed(arrival);
         }
         self.reader.clear_obsolete_history_failure();
+        self.follow_forms();
         let mut commands = self.advance_target();
         commands.extend(self.read_members(need_members));
         commands
@@ -1983,6 +2425,7 @@ impl Chat {
         if self.composer.close(&self.place.session, &closed) {
             self.post = None;
         }
+        self.forget_seek();
         self.refusal = None;
         self.pick = None;
         self.reading = None;
@@ -2023,6 +2466,11 @@ pub fn editor_selection(editor: &TextEdit) -> Selection {
 /// Key of a post's element in the transcript.
 pub fn post_key(sequence: u64) -> String {
     format!("message-{sequence}")
+}
+
+/// Key of the element of a post's form in the transcript.
+pub fn form_key(post: &str) -> String {
+    format!("form-{post}")
 }
 
 /// Key of an attachment card's element in the transcript.

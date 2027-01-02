@@ -15,6 +15,7 @@ use crate::model::{
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
 use crate::ui::{COMPOSER_HEIGHT, announced, begins, body, spinner, washed};
+use crate::views::chat::form::{AnswerFields, FormPress};
 use crate::views::chat::lists::{Lists, Side};
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
@@ -82,6 +83,8 @@ pub struct AppState {
     pub lines: PaneLines,
     /// Where the usage tiles are drawn, for the open tile's details to grow from.
     pub usage_grid: rune::Live<[f32; 4]>,
+    /// The editors of the answers in the shown transcript.
+    pub(crate) answers: AnswerFields,
     /// The chat's floating lists of channels and members.
     pub lists: Lists,
     /// Height of the chat's floating footer as laid out.
@@ -92,6 +95,8 @@ pub struct AppState {
     pub(crate) chat_end: f32,
     /// Top and bottom of the chat between its header and footer, in window points as presented.
     pub(crate) chat_band: Cell<[f32; 2]>,
+    /// The press that last opened or closed a form to answers.
+    pub(crate) form_press: Option<FormPress>,
     /// The presented system text scale for catalog status and chat widgets.
     pub(crate) type_scale: Cell<f32>,
     /// Whether the chat's posts, as laid out, are taller than its transcript shows at once.
@@ -164,11 +169,13 @@ impl AppState {
             networks: TextEdit::new(""),
             lines: PaneLines::default(),
             usage_grid: rune::Live::new([0.0; 4]),
+            answers: AnswerFields::default(),
             lists: Lists::default(),
             chat_footer: COMPOSER_HEIGHT,
             chat_viewport: 0.0,
             chat_end: 0.0,
             chat_band: Cell::new([0.0; 2]),
+            form_press: None,
             type_scale: Cell::new(1.0),
             chat_overflows: false,
             jump_hold: JumpHold::default(),
@@ -218,6 +225,9 @@ impl AppState {
     /// Change the model, lending the chat its composer while that is in use: only the chat knows
     /// when it lets go of the draft being written.
     fn change(&mut self, change: impl FnOnce(&mut Model)) {
+        if let Some(chat) = &mut self.model.chat {
+            self.answers.save_unfinished(chat);
+        }
         if self.model.page == Page::Chat
             && (self.composer.focused || self.composer.is_composing())
             && let Some(chat) = &mut self.model.chat
@@ -367,7 +377,21 @@ impl AppState {
             }
             _ => None,
         };
+        let answering = self.answers.focused();
+        if let Some(post) = self
+            .model
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.form_of(&event))
+        {
+            views::chat::form::keep_actions(self, post.as_ref(), tx);
+        }
         self.handle(event);
+        if answering.is_some() && self.answers.focused() != answering {
+            // Its form was settled elsewhere. Rune would hand the focus to the next field,
+            // and with it what the user is still typing.
+            tx.focus(views::chat::TRANSCRIPT, false);
+        }
         if alert != self.model.alert_opening() {
             self.chat_arrivals = Arrivals::default();
             tx.instant();
@@ -460,6 +484,7 @@ impl AppState {
         for (line, fate) in self.model.take_submit_receipts() {
             self.lines.settle(line, fate);
         }
+        self.answers.follow(&self.model);
         self.follow_usage();
         self.follow_widgets();
         if !views::chat::widget::uncovered(self) {
@@ -632,6 +657,19 @@ impl AppState {
             chat.edit(self.composer.text.clone(), selection);
         }
         self.settle();
+    }
+
+    /// The user changed the text of an answer.
+    pub(crate) fn answer_typed(&mut self, post: &str, question: &str) {
+        self.touched();
+        let Some(edit) = self.answers.get(post, question) else {
+            return;
+        };
+        let text = edit.display().0;
+        self.chat(|chat, _| {
+            chat.write_answer(post, question, &text);
+            Vec::new()
+        });
     }
 
     /// The caret or selection moved in the chat composer.
@@ -937,7 +975,7 @@ fn view_page(
         Page::Settings => views::settings::settings(s, p, insets),
         Page::Workspaces => views::workspaces::workspaces(s, p, insets),
         Page::Pane => views::pane::pane(s, p, insets, CellMetrics::new(cx.env().scale)),
-        Page::Chat => views::chat::page(s, p, insets, cx.system_text_scale()),
+        Page::Chat => views::chat::page(s, p, insets, cx),
     };
     views::framed(content, insets)
 }

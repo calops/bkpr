@@ -4,6 +4,7 @@
 //! to its upload however the native editor or input method changed the text around it.
 
 use crate::chat_history::file_glyph;
+use crate::chat_questions::Forms;
 use bkpr_foreground_transport::{
     AttachmentDescriptor, ChannelAttachmentSpan, ChannelEntry, ChannelMentionSpan,
     ChannelRosterEntry, MAX_ATTACHMENTS, MAX_MENTIONS, MAX_POST_BYTES, PaneCatalog, PostMentions,
@@ -25,9 +26,11 @@ const REBOUND_MENTION: &str =
 const AMBIGUOUS_MARKER: &str =
     "Could not locate this edit around the attachment. Select the text to edit.";
 
-/// Unsent drafts of every channel, with their staged files.
+/// Unsent drafts of every channel, with their staged files, and the answers to its forms.
 #[derive(Default)]
 pub struct Composer {
+    /// Unsent answers, which end with the drafts of their channel, workspace or session.
+    pub forms: Forms,
     drafts: Vec<Draft>,
     next_upload: u64,
     draft_revision: u64,
@@ -61,13 +64,50 @@ impl<'a> Target<'a> {
     }
 }
 
-/// One channel's unsent text and files.
-pub struct Draft {
+/// A [`Target`] of its own, for what outlives the selection.
+pub(crate) struct Scope {
     session: String,
     daemon: String,
     instance: String,
     workspace: String,
     channel: String,
+}
+
+impl From<Target<'_>> for Scope {
+    fn from(target: Target<'_>) -> Self {
+        Self {
+            session: target.session.to_owned(),
+            daemon: target.daemon.to_owned(),
+            instance: target.instance.to_owned(),
+            workspace: target.workspace.to_owned(),
+            channel: target.channel.to_owned(),
+        }
+    }
+}
+
+impl Scope {
+    pub(crate) fn target(&self) -> Target<'_> {
+        Target {
+            session: &self.session,
+            daemon: &self.daemon,
+            instance: &self.instance,
+            workspace: &self.workspace,
+            channel: &self.channel,
+        }
+    }
+
+    /// Whether the workspace is still one of `panes`, or belongs to another session.
+    fn listed(&self, panes: &PaneCatalog) -> bool {
+        self.session != panes.session.session_id
+            || (self.instance == panes.session.session_instance_id
+                && (panes.workspaces.iter())
+                    .any(|workspace| workspace.workspace_id == self.workspace))
+    }
+}
+
+/// One channel's unsent text and files.
+pub struct Draft {
+    scope: Scope,
     /// Editor text, attachment markers included.
     pub text: String,
     /// Delivery state.
@@ -183,11 +223,7 @@ pub enum Phase {
 impl Draft {
     fn new(target: Target<'_>, text: String) -> Self {
         Self {
-            session: target.session.to_owned(),
-            daemon: target.daemon.to_owned(),
-            instance: target.instance.to_owned(),
-            workspace: target.workspace.to_owned(),
-            channel: target.channel.to_owned(),
+            scope: Scope::from(target),
             text,
             phase: Phase::Idle,
             files: Vec::new(),
@@ -197,13 +233,7 @@ impl Draft {
 
     /// The channel this draft belongs to.
     pub fn target(&self) -> Target<'_> {
-        Target {
-            session: &self.session,
-            daemon: &self.daemon,
-            instance: &self.instance,
-            workspace: &self.workspace,
-            channel: &self.channel,
-        }
+        self.scope.target()
     }
 
     /// Whether the text may change.
@@ -464,11 +494,13 @@ impl Composer {
         self.pending().map(|index| self.drafts.swap_remove(index))
     }
 
-    /// Whether a post was submitted without a confirmed outcome.
+    /// Whether a post or an answer was submitted without a confirmed outcome.
     pub fn delivery_uncertain(&self) -> bool {
-        self.drafts
-            .iter()
-            .any(|draft| matches!(draft.phase, Phase::Sending | Phase::Unknown))
+        self.forms.uncertain()
+            || self
+                .drafts
+                .iter()
+                .any(|draft| matches!(draft.phase, Phase::Sending | Phase::Unknown))
     }
 
     fn pending(&self) -> Option<usize> {
@@ -889,26 +921,23 @@ impl Composer {
 
     /// Drop the draft of a closed channel. Returns whether it was being sent.
     pub fn close(&mut self, session: &SessionInfo, channel: &ChannelEntry) -> bool {
-        self.index(Target::new(session, channel))
+        let closed = Target::new(session, channel);
+        self.forms.retain(|scope| scope.target() != closed);
+        self.index(closed)
             .is_some_and(|index| matches!(self.drafts.swap_remove(index).phase, Phase::Sending))
     }
 
     /// Drop drafts of workspaces that left this session.
     pub fn reconcile_workspaces(&mut self, panes: &PaneCatalog) {
-        self.drafts.retain(|draft| {
-            draft.session != panes.session.session_id
-                || (draft.instance == panes.session.session_instance_id
-                    && panes
-                        .workspaces
-                        .iter()
-                        .any(|workspace| workspace.workspace_id == draft.workspace))
-        });
+        self.drafts.retain(|draft| draft.scope.listed(panes));
+        self.forms.retain(|scope| scope.listed(panes));
     }
 
     /// Drop drafts of sessions that are no longer current.
     pub fn reconcile_sessions(&mut self, current: impl Fn(&str, &str) -> bool) {
-        self.drafts
-            .retain(|draft| current(&draft.session, &draft.daemon));
+        let current = |scope: &Scope| current(&scope.session, &scope.daemon);
+        self.drafts.retain(|draft| current(&draft.scope));
+        self.forms.retain(current);
     }
 }
 

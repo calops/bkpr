@@ -1,12 +1,16 @@
 //! Named demo states for headless `--scene` captures, one per page or dialog.
 
 use crate::app::AppState;
+use crate::chat::Scroll;
 use crate::demo;
 use crate::fixtures;
 use crate::model::{Downloads, Event, HostKey, Modal, Occurrence};
 use crate::notifications::Distributor;
 use crate::views::chat::lists::Side;
-use bkpr_foreground_transport::{ChannelId, ChannelUpdate, HistoryPage, MessageEntry};
+use bkpr_foreground_transport::{
+    ChannelId, ChannelUpdate, HistoryPage, MessageEntry, OpenQuestions, WorkspaceChannels,
+};
+use bkpr_mobile_core::chat_questions::Choice;
 use bkpr_mobile_core::chat_widgets::Key;
 use bkpr_mobile_core::push::{PushDestinationRow, PushHostRow, PushView};
 use bkpr_protocol::channels::{ChannelCursor, MessageId, ParticipantId};
@@ -134,6 +138,57 @@ fn transcript(s: &mut AppState, messages: Vec<MessageEntry>) {
     s.handle(Event::Channel(watch, ChannelUpdate::Current));
 }
 
+/// A transcript with `count` forms waiting, the oldest of them `oldest`.
+fn questions(s: &mut AppState, messages: Vec<MessageEntry>, count: u32, oldest: u64) {
+    transcript(s, messages);
+    let chat = s.model.chat.as_ref().expect("demo chat");
+    let open = |count, oldest_sequence, needs_attention| OpenQuestions {
+        count,
+        oldest: MessageId(format!("message-{oldest_sequence}")),
+        oldest_sequence,
+        needs_attention,
+    };
+    let selected = chat.reader.selected.as_ref().expect("demo channel");
+    let listed = chat.reader.channels.iter();
+    let forms = listed
+        .flat_map(|channels| channels.choices())
+        .map(|channel| {
+            let shown = channel.id == selected.id;
+            let open = if shown {
+                open(count, oldest, true)
+            } else {
+                open(1, 1, false)
+            };
+            (channel.id.clone(), open)
+        })
+        .collect();
+    let watch = chat.watching();
+    s.handle(Event::WorkspaceChannels(
+        watch,
+        Some(WorkspaceChannels {
+            open_forms: forms,
+            ..Default::default()
+        }),
+    ));
+}
+
+/// The first form filled in, with words of its own for one question.
+fn filled(s: &mut AppState) {
+    questions(s, fixtures::open_questions(), 3, 1);
+    s.chat(|chat, _| {
+        let mut choose = |question, choice| chat.choose_answer("message-1", question, &choice);
+        let option = |label: &str| Choice::Option(label.into());
+        choose("place", option("Above the composer"));
+        choose("when", option("Link dropped"));
+        choose("when", option("Delivery unknown"));
+        choose("when", Choice::Other);
+        chat.write_answer("message-1", "when", "Host restarting");
+        chat.position.follows = false;
+        chat.scroll = Some(Scroll::To(0.0));
+        Vec::new()
+    });
+}
+
 /// Scenes registered with Rune's snapshot runner.
 pub const SCENES: &[(&str, Setup)] = &[
     ("home", |_| {}),
@@ -228,6 +283,24 @@ pub const SCENES: &[(&str, Setup)] = &[
     }),
     ("chat-recipients", |s| {
         transcript(s, fixtures::recipient_messages())
+    }),
+    ("chat-questions", |s| {
+        questions(s, fixtures::open_questions(), 3, 1)
+    }),
+    ("chat-question-filled", filled),
+    ("chat-questions-settled", |s| {
+        questions(s, fixtures::settled_questions(), 1, 5)
+    }),
+    ("chat-question-lost", |s| {
+        let form = fixtures::banner_form(1);
+        let mut answer = fixtures::answering(2, &form, fixtures::banner_answers());
+        answer.sequence = 9;
+        transcript(s, vec![answer]);
+        s.chat(|chat, _| chat.find_question("message-2"));
+    }),
+    ("chat-questions-channels", |s| {
+        questions(s, fixtures::open_questions(), 3, 1);
+        list(s, Side::Channels);
     }),
     ("chat-attachments", |s| {
         chat(s);

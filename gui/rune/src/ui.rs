@@ -482,6 +482,34 @@ pub(crate) fn scaled_pill<M>(
     pill_with(key, leading, caption, look, enabled, p, action)
 }
 
+/// An outlined [`pill`], or with `primary` a filled one, sized to the system text scale.
+pub(crate) fn form_pill<M>(
+    key: &str,
+    caption: &str,
+    primary: bool,
+    enabled: bool,
+    type_scale: f32,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let flat = PillLook::flat(primary, enabled, p);
+    let look = PillLook {
+        type_scale,
+        rim: Some(if primary && enabled {
+            p.primary().alpha(if p.dark { 0.34 } else { 0.24 })
+        } else {
+            p.rule
+        }),
+        fill: if primary {
+            flat.fill
+        } else {
+            Color::TRANSPARENT
+        },
+        ..flat
+    };
+    pill_with(key, None, caption, look, enabled, p, action)
+}
+
 /// A primary [`pill`] with a rim, to stay distinct on a tinted card. It grows with `type_scale`,
 /// the system's text size, and never gets a smaller target.
 pub fn raised_pill<M>(
@@ -1036,7 +1064,7 @@ pub fn checkbox<M>(
 ) -> El {
     row()
         .key(key.to_owned())
-        .role("checkbox")
+        .role(ChoiceMark::Check.role())
         .label(label.to_owned())
         .checked(checked)
         .focusable(true)
@@ -1046,24 +1074,108 @@ pub fn checkbox<M>(
         .gap(8.0)
         .center_y()
         .on_press(action)
-        .child(
-            row()
-                .size(18.0, 18.0)
-                .radius(3.0)
-                .border(1.0, p.accent)
-                .fill(if checked {
-                    p.accent.alpha(0.18)
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .center()
-                .child(
-                    text(if checked { "✓" } else { "" })
-                        .font(sans(13.0, 400.0))
-                        .color(p.ink),
-                ),
-        )
+        .child(choice_mark(ChoiceMark::Check, checked, true, 1.0, p))
         .child(body(label, 13.0, p.ink).grow(1.0).min_w(0.0))
+}
+
+/// How a choice shows whether it is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceMark {
+    /// One of several that go together.
+    Check,
+    /// The only one of its group.
+    Radio,
+}
+
+impl ChoiceMark {
+    /// The accessibility role of its control.
+    pub fn role(self) -> &'static str {
+        match self {
+            Self::Check => "checkbox",
+            Self::Radio => "radio",
+        }
+    }
+}
+
+/// The box or circle beside a choice, sized to the text at `type_scale`.
+pub fn choice_mark(
+    kind: ChoiceMark,
+    checked: bool,
+    enabled: bool,
+    type_scale: f32,
+    p: &Palette,
+) -> El {
+    let size = 18.0 * type_scale.max(1.0);
+    let tint = if enabled { p.accent } else { p.muted };
+    let mark = row()
+        .size(size, size)
+        .shrink_by(0.0)
+        .border(1.0, tint)
+        .fill(if checked {
+            tint.alpha(0.18)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .center();
+    match kind {
+        ChoiceMark::Check => mark.radius(3.0).child(
+            text(if checked { "✓" } else { "" })
+                .font(sans(13.0 * type_scale.max(1.0), 400.0))
+                .color(p.ink)
+                .a11y_hidden(),
+        ),
+        ChoiceMark::Radio => mark.radius(size / 2.0).children(checked.then(|| {
+            rune::el()
+                .size(size / 2.0, size / 2.0)
+                .radius(size / 4.0)
+                .fill(tint)
+        })),
+    }
+}
+
+/// A full-width outlined choice around `content`, announced as `label`.
+#[allow(clippy::too_many_arguments)]
+pub fn choice_row<M>(
+    key: &str,
+    label: &str,
+    kind: ChoiceMark,
+    checked: bool,
+    enabled: bool,
+    content: El,
+    type_scale: f32,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let choice = action_surface(
+        row()
+            .w_full()
+            .min_h(44.0)
+            .px(13.0)
+            .py(9.0)
+            .gap(11.0)
+            .center_y()
+            .radius(theme::TILE_RADIUS)
+            .border(1.0, if checked { p.accent } else { p.rule })
+            .fill(if checked {
+                p.accent.alpha(0.14)
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .child(choice_mark(kind, checked, enabled, type_scale, p))
+            .child(content),
+        key,
+        label,
+        enabled,
+        p,
+        action,
+    )
+    .role(kind.role())
+    .checked(checked);
+    if enabled {
+        choice
+    } else {
+        disabled_button(choice)
+    }
 }
 
 /// A busy indicator: a ring breathing on the shared wall clock.

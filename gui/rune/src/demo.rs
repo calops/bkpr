@@ -11,7 +11,7 @@ use crate::identity::{DeviceKey, KeyError};
 use crate::model::{Command, Discovery, Event, Fault, Model};
 use bkpr_foreground_transport::{
     ChannelPage, ChannelUpdate, CreationOutcome, HistoryPage, PaneInputSubmitError, PaneScene,
-    PostOutcome,
+    PostOutcome, QuestionOutcome,
 };
 use bkpr_mobile_core::chat_images::LoadError;
 use bkpr_protocol::{channels::ChannelCursor, scene_wire};
@@ -121,7 +121,7 @@ pub fn answer(command: Command) -> Vec<Event> {
             }),
         )],
         Command::FindChannel { generation, .. } => vec![Event::ChannelFound(generation, Ok(None))],
-        Command::WatchChannel { at, generation } => {
+        Command::WatchChannel { at, generation, .. } => {
             let messages = fixtures::messages();
             let sequence = messages.last().map_or(0, |message| message.sequence);
             vec![
@@ -160,6 +160,16 @@ pub fn answer(command: Command) -> Vec<Event> {
             remote: at.remote,
             request,
             outcome: PostOutcome::Rejected("the offline demo does not post".into()),
+        }],
+        Command::ResolveQuestion { at, request, .. } => vec![Event::QuestionResolved {
+            remote: at.remote,
+            request,
+            outcome: QuestionOutcome::Rejected("the offline demo does not answer.".into()),
+        }],
+        Command::CheckQuestion { at, request, .. } => vec![Event::QuestionChecked {
+            remote: at.remote,
+            request,
+            result: Err(Fault::other(OFFLINE)),
         }],
         Command::Image { key, attempt, .. } => {
             let result = if key.attachment == fixtures::SCREENSHOT {

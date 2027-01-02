@@ -8,7 +8,7 @@ Policy and presentation rules of the mobile app that do not depend on its UI too
 | --- | --- | --- |
 | `chat_markdown`, `links`, `usage` | none | Markdown to blocks, external link validation, usage rows |
 | `terminal_images` | none | Which Kitty image generations to keep, scene validation, draw order |
-| `chat_draft`, `chat_history`, `chat_images`, `chat_reader`, `chat_widgets` | `history` | Drafts and uploads, message windows, image loading, notification targets, which widgets run |
+| `chat_draft`, `chat_history`, `chat_images`, `chat_questions`, `chat_reader`, `chat_widgets` | `history` | Drafts and uploads, message windows, image loading, what is filled into question forms and their attempts, jump targets and waiting forms, which widgets run |
 | `appearance` | `storage` | The stored glass preference |
 | `platform` | `platform` | Clipboard and export contracts of the host platform, and their wording |
 | `push` | `push` | UnifiedPush pairing, revocation and tap verification |
@@ -25,6 +25,11 @@ The default modules must not need a file system, Tokio or the transport.
 - `Store::finish` only bounds its own store. The app keeps the stores of several chats, so it calls `chat_images::make_room` over all of them first.
 - `chat_widgets` starts nothing by itself: only the reader's press of Run does, and only with `Support::Ready`. It has no process or thread. Whatever drops a run cancels the read of its script.
 - Drafts are never resubmitted after an uncertain delivery.
+- A form shows the state with the highest revision, whichever read brought it. `History` also keeps states that arrive before their post. Never show a form as answered or dismissed without a state from the host.
+- After an attempt at a form with an unknown outcome, nothing may be sent until the form was read again. Repeating the same decision then reuses its idempotency key; another decision gets a new one.
+- Only a newly accepted decision that woke nobody, on a form whose agent has not left, says that the agent wasn't notified (`unnoticed`). Never claim delivery from a positive wake count.
+- A channel that can't be posted to has no waiting forms and takes no answers, whatever its host counts.
+- A form's text comes from the structured field. The post body stops at `fallback_start`, where its Markdown version begins.
 
 ## Checks
 

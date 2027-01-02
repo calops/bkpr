@@ -12,15 +12,17 @@ use bkpr_protocol::{
     SessionInfo, bulk,
     channels::{
         AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
-        ChannelChangeKind, ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage,
-        ChannelPost, ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, ChannelSummary,
+        ChannelCatalogChange, ChannelCatalogCursor, ChannelCatalogPage, ChannelChangeKind,
+        ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage, ChannelPost,
+        ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, ChannelSummary,
         MAX_ATTACHMENTS, MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS,
-        MessageId, MessageSummary, ParticipantId, ParticipantKind, PostIntent,
+        MessageId, MessageSummary, ParticipantId, ParticipantKind, PostIntent, QuestionAction,
     },
 };
 use futures::FutureExt as _;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::File,
     future::Future,
     io::{Read, Seek as _},
@@ -36,6 +38,10 @@ use tokio::{
 };
 
 pub use bkpr_protocol::channels::{
+    ANSWER_NO, ANSWER_YES, AnswerError, AnsweredQuestion, OpenQuestions, Question, QuestionAnswer,
+    QuestionAnswers, QuestionForm, QuestionKind, QuestionOption, QuestionState,
+};
+pub use bkpr_protocol::channels::{
     ChannelAttachmentSpan, ChannelMentionSpan, ChannelResolvedMentionSpan, ChannelRosterEntry,
     MAX_MENTIONS, MAX_POST_BYTES,
 };
@@ -44,6 +50,8 @@ const CHANNEL_PAGE_LIMIT: u16 = 32;
 const SPAN_SUPPORT_PAGE_LIMIT: u16 = 1;
 const CHANNEL_WATCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const CHANNEL_BUSY_DELAYS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(200)];
+const CATALOG_BUSY_DELAY: Duration = Duration::from_millis(50);
+const MAX_CATALOG_BUSY_DELAY: Duration = Duration::from_secs(2);
 
 /// One channel in a selected workspace; only its opaque ID selects history.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +66,21 @@ pub struct ChannelEntry {
     pub direct: bool,
     /// Whether this channel supports user posts. Live workspace and client admission are rechecked on send.
     pub can_post: bool,
+    /// Forms waiting for the user when this channel was listed, if any.
+    pub open_questions: Option<OpenQuestions>,
+}
+
+/// The channels of one workspace where forms wait for the user. A channel without an entry has
+/// none.
+pub type OpenForms = HashMap<ChannelId, OpenQuestions>;
+
+/// What the catalog last reported about the channels of one workspace.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkspaceChannels {
+    /// Where forms wait for the user.
+    pub open_forms: OpenForms,
+    /// [`ChannelEntry::can_post`] of every reported channel.
+    pub can_post: HashMap<ChannelId, bool>,
 }
 
 /// A bounded page of channels ordered by opaque ID.
@@ -97,6 +120,10 @@ pub struct MessageEntry {
     pub attachment_spans: Vec<ChannelAttachmentSpan>,
     /// Exact committed byte ranges in `text` that name addressed participants, for display only.
     pub mention_spans: Vec<ChannelResolvedMentionSpan>,
+    /// Questions the post asks. `text` also has them in Markdown, from `fallback_start` on.
+    pub question_form: Option<Box<QuestionForm>>,
+    /// The form this post answers.
+    pub question_answer: Option<Box<AnsweredQuestion>>,
 }
 
 /// Server-established author identity and agent observations, independent of the display name.
@@ -210,6 +237,8 @@ pub enum ChannelUpdate {
     Snapshot(HistoryPage),
     /// Newly observed posts in ascending sequence order; does not change freshness.
     Appended(HistoryPage),
+    /// State of a post's form as read after it changed; does not change freshness.
+    Form(MessageId, QuestionStatus),
     /// A read was refused before dispatch. Retain the transcript as cached while retrying.
     Retrying,
     /// The initial snapshot or all data needed to recover through the observed head precedes this.
@@ -225,6 +254,9 @@ pub struct ChannelWatchUpdates {
     /// First notification enables current member-name lookup. Later ones invalidate that cache.
     /// Coalesces without occupying the transcript's reserved receive slot.
     pub roster: watch::Sender<()>,
+    /// Changes to the workspace's channels, absent until read. A server that can't report its
+    /// catalog leaves this unchanged.
+    pub channels: watch::Sender<Option<WorkspaceChannels>>,
 }
 
 /// Observe one exact channel over pinned SSH without opening a pane or marking it read.
@@ -238,16 +270,25 @@ pub struct ChannelWatchUpdates {
 /// requests bounded detach. Dropping the future immediately closes its socket.
 /// A typed Busy read retries at most twice in the same attachment with the
 /// same bounds. Other errors end the watch without reconnecting.
+///
+/// `retained` names posts kept from an earlier watch whose form can still change. Those outside
+/// the snapshot are read again before `ChannelUpdate::Current`.
+#[allow(clippy::too_many_arguments)]
 pub async fn watch_channel(
     config: &Config,
     pin: &HostPin,
     identity: &UserIdentity,
     session: &SessionInfo,
     selected: &ChannelEntry,
+    retained: Vec<MessageId>,
     stop: watch::Receiver<bool>,
     updates: ChannelWatchUpdates,
 ) -> Result<()> {
-    let ChannelWatchUpdates { transcript, roster } = updates;
+    let ChannelWatchUpdates {
+        transcript,
+        roster,
+        channels,
+    } = updates;
     ensure!(
         transcript.max_capacity() == 1,
         "channel update queue capacity must be one"
@@ -263,21 +304,28 @@ pub async fn watch_channel(
         stop,
         &transcript,
         async |client, lifetime| {
-            if selected.direct {
-                let end = pin!(native_detached(lifetime));
-                return observe_channel(client, &selected.id, &transcript, end).await;
-            }
-            let mut observer = client.fork();
-            let end = pin!(native_lifetime(lifetime, |event| observe_roster_event(
-                event, &roster
-            )));
-            let mut watching = pin!(observe_channel(client, &selected.id, &transcript, end));
+            let (mut observer, mut counter) = (client.fork(), client.fork());
+            let end = pin!(async {
+                if selected.direct {
+                    native_detached(lifetime).await
+                } else {
+                    native_lifetime(lifetime, |event| observe_roster_event(event, &roster)).await
+                }
+            });
+            let watching = observe_channel(client, &selected.id, &retained, &transcript, end);
+            let members = async {
+                if !selected.direct && role_activity(&mut observer, false).await.is_ok() {
+                    roster.send_replace(());
+                }
+                std::future::pending::<Result<()>>().await
+            };
+            // Neither lane delays the transcript: it is polled first and doesn't wait on them.
             tokio::select! {
                 biased;
-                result = &mut watching => result,
-                Ok(()) = role_activity(&mut observer, false) => {
-                    roster.send_replace(());
-                    watching.await
+                result = watching => result,
+                result = members => result,
+                result = observe_channels(&mut counter, &selected.workspace_id, &channels) => {
+                    result
                 }
             }
         },
@@ -313,7 +361,60 @@ pub enum PostOutcome {
     Unknown(String),
 }
 
-/// Generate a key for one user post or file upload. Store it with the original scope and payload.
+/// What the user does with a whole form.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuestionDecision {
+    /// Answer it.
+    Answer(QuestionAnswers),
+    /// Close it without an answer.
+    Dismiss,
+}
+
+/// State of a form at one revision, without its questions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuestionStatus {
+    /// Backend-owned state.
+    pub state: QuestionState,
+    /// Revision of `state` and `author_departed`; see [`QuestionForm::revision`].
+    pub revision: u64,
+    /// See [`QuestionForm::author_departed`].
+    pub author_departed: bool,
+}
+
+impl From<QuestionForm> for QuestionStatus {
+    fn from(form: QuestionForm) -> Self {
+        Self {
+            state: form.state,
+            revision: form.revision,
+            author_departed: form.author_departed,
+        }
+    }
+}
+
+/// The durable outcome of one [`QuestionDecision`].
+#[derive(Debug)]
+pub enum QuestionOutcome {
+    /// A matching daemon receipt supplies the state of the form.
+    Resolved {
+        /// Whether this decision was committed. Otherwise an earlier one had settled the form.
+        accepted: bool,
+        /// Whether anyone was woken for it. This is not delivery.
+        woken: bool,
+        /// The form's state at the receipt.
+        status: QuestionStatus,
+    },
+    /// The decision is known not to have been committed.
+    Rejected(String),
+    /// The selected channel is or became read-only, so nothing was dispatched.
+    CannotPost(String),
+    /// The selected authority is no longer available and nothing was committed.
+    AuthorityChanged(String),
+    /// No authoritative receipt was obtained after dispatch became possible. Read the form before
+    /// deciding again, and repeat an identical decision only under its original key.
+    Unknown(String),
+}
+
+/// Generate a key for one user post, file upload or form decision. Store it with the original scope and payload.
 ///
 /// Returns an error if the operating system cannot provide secure random bytes.
 pub fn new_post_key() -> Result<String> {
@@ -364,7 +465,7 @@ pub async fn post_channel(
     if !selected.can_post || selected.direct {
         return PostOutcome::CannotPost("selected channel is read-only".to_owned());
     }
-    settle_post(cancelled, async |progress| {
+    settle(cancelled, async |progress| {
         validate_identity(&selected.workspace_id, "workspace ID")?;
         ensure!(
             attachments.len() <= MAX_ATTACHMENTS,
@@ -397,7 +498,7 @@ pub async fn post_channel(
             deadline,
             exchange(config, identity, prepared, None, async |client, _| {
                 if !verify_post_scope(client, selected).await? {
-                    *progress = PostProgress::Resolved(PostOutcome::CannotPost(
+                    *progress = Progress::Resolved(PostOutcome::CannotPost(
                         "selected channel is now read-only".to_owned(),
                     ));
                     return Ok(());
@@ -409,7 +510,7 @@ pub async fn post_channel(
                     let roster = channel_roster(client, selected, deadline).await?;
                     if !bindings_current(bindings, &roster) {
                         *progress =
-                            PostProgress::Resolved(PostOutcome::Rejected(STALE_MENTION.to_owned()));
+                            Progress::Resolved(PostOutcome::Rejected(STALE_MENTION.to_owned()));
                         return Ok(());
                     }
                 }
@@ -421,7 +522,7 @@ pub async fn post_channel(
                 let operation = Operation::Channels { request };
                 let response = client
                     .request_response(&operation, MAX_ACK, || {
-                        *progress = PostProgress::Dispatched;
+                        *progress = Progress::Dispatched;
                         Ok(())
                     })
                     .await?;
@@ -431,12 +532,8 @@ pub async fn post_channel(
                 else {
                     unreachable!();
                 };
-                *progress = PostProgress::Resolved(post_outcome(
-                    response,
-                    &selected.id,
-                    post,
-                    &attachments,
-                ));
+                *progress =
+                    Progress::Resolved(post_outcome(response, &selected.id, post, &attachments));
                 Ok(())
             }),
         )
@@ -445,6 +542,185 @@ pub async fn post_channel(
         Ok(())
     })
     .await
+}
+
+const QUESTIONS_UNSUPPORTED: &str =
+    "This server can't take answers here. Update Bkpr there, or reply with a message.";
+
+/// Answer or dismiss one form as the session user, in a single dispatch.
+///
+/// Reads the post first on the same connection, and is rejected before dispatch if the server
+/// doesn't return its form. The caller validates the answers and keeps the key bound to the
+/// decision. The deadline, cancellation and receipt rules are those of [`post_channel`].
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_question(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    selected: &ChannelEntry,
+    message_id: &MessageId,
+    decision: QuestionDecision,
+    idempotency_key: String,
+    deadline: Duration,
+    cancelled: impl Future<Output = ()>,
+) -> QuestionOutcome {
+    if !selected.can_post {
+        return QuestionOutcome::CannotPost("selected channel is read-only".to_owned());
+    }
+    settle(cancelled, async |progress| {
+        validate_identity(&selected.workspace_id, "workspace ID")?;
+        let operation = Operation::Channels {
+            request: ChannelRequest::ResolveQuestion {
+                channel_id: selected.id.clone(),
+                message_id: message_id.clone(),
+                idempotency_key,
+                action: match decision {
+                    QuestionDecision::Answer(answers) => QuestionAction::Answer { answers },
+                    QuestionDecision::Dismiss => QuestionAction::Dismiss {},
+                },
+            },
+        };
+        let Operation::Channels { request } = &operation else {
+            unreachable!();
+        };
+        request.validate()?;
+        let prepared = prepare_exact_session(config, pin, session)?;
+        timeout(
+            deadline,
+            exchange(config, identity, prepared, None, async |client, _| {
+                decide(client, selected, message_id, &operation, deadline, progress).await
+            }),
+        )
+        .await
+        .context("foreground SSH answer deadline expired")??;
+        Ok(())
+    })
+    .await
+}
+
+async fn decide(
+    client: &mut NativeClient<'_>,
+    selected: &ChannelEntry,
+    message_id: &MessageId,
+    operation: &Operation,
+    deadline: Duration,
+    progress: &mut Progress<QuestionOutcome>,
+) -> Result<()> {
+    if !verify_post_scope(client, selected).await? {
+        *progress = Progress::Resolved(QuestionOutcome::CannotPost(
+            "selected channel is now read-only".to_owned(),
+        ));
+        return Ok(());
+    }
+    dispatch_question(
+        client,
+        &selected.id,
+        message_id,
+        operation,
+        deadline,
+        progress,
+    )
+    .await
+}
+
+async fn dispatch_question(
+    client: &mut NativeClient<'_>,
+    channel_id: &ChannelId,
+    message_id: &MessageId,
+    operation: &Operation,
+    deadline: Duration,
+    progress: &mut Progress<QuestionOutcome>,
+) -> Result<()> {
+    let response = read_channel_operation(
+        client,
+        &message_read(channel_id, message_id),
+        deadline,
+        None,
+    )
+    .await?;
+    if project_form(response, message_id)?.is_none() {
+        *progress = Progress::Resolved(QuestionOutcome::Rejected(QUESTIONS_UNSUPPORTED.to_owned()));
+        return Ok(());
+    }
+    let response = client
+        .request_response(operation, MAX_METADATA, || {
+            *progress = Progress::Dispatched;
+            Ok(())
+        })
+        .await?;
+    *progress = Progress::Resolved(question_outcome(response, channel_id, message_id));
+    Ok(())
+}
+
+fn question_outcome(
+    response: Response,
+    channel_id: &ChannelId,
+    message_id: &MessageId,
+) -> QuestionOutcome {
+    let response = match refused(response) {
+        Ok(response) => response,
+        Err(outcome) => return outcome,
+    };
+    match native_payload(response) {
+        Ok(Payload::Channels(ChannelResponse::QuestionResolved { receipt }))
+            if &receipt.channel_id == channel_id && &receipt.message_id == message_id =>
+        {
+            QuestionOutcome::Resolved {
+                accepted: receipt.accepted,
+                woken: receipt.wake_count > 0,
+                status: QuestionStatus {
+                    state: receipt.state,
+                    revision: receipt.revision,
+                    author_departed: receipt.author_departed,
+                },
+            }
+        }
+        _ => QuestionOutcome::Unknown("unconfirmed native answer receipt".to_owned()),
+    }
+}
+
+/// Read the current state of one exact post's form over a separate pinned connection, without marking
+/// anything read. `None` means that the server returned the post without a form.
+pub async fn read_question_form(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    selected: &ChannelEntry,
+    message_id: &MessageId,
+    deadline: Duration,
+) -> Result<Option<QuestionStatus>> {
+    let operation = message_read(&selected.id, message_id);
+    let response = read_channels(config, pin, identity, session, &operation, deadline).await?;
+    project_form(response, message_id)
+}
+
+fn message_read(channel_id: &ChannelId, message_id: &MessageId) -> Operation {
+    Operation::Channels {
+        request: ChannelRequest::Read {
+            channel_id: channel_id.clone(),
+            message_id: message_id.clone(),
+            supports_file_attachments: true,
+            supports_attachment_spans: true,
+            supports_events: true,
+            supports_questions: true,
+        },
+    }
+}
+
+fn project_form(
+    response: ChannelResponse,
+    message_id: &MessageId,
+) -> Result<Option<QuestionStatus>> {
+    let ChannelResponse::Message { message } = response else {
+        bail!("native message read returned an unexpected response");
+    };
+    ensure!(
+        &message.message.id == message_id,
+        "native message read returned a different post"
+    );
+    Ok(message.question_form.map(|form| (*form).into()))
 }
 
 /// Upload one local file into the selected channel over the authenticated bulk path.
@@ -661,43 +937,88 @@ fn verify_uploaded(
     Ok(attachment)
 }
 
-enum PostProgress {
+enum Progress<O> {
     BeforeDispatch,
     Dispatched,
-    Resolved(PostOutcome),
+    Resolved(O),
 }
 
-async fn settle_post(
+/// The outcomes every single-dispatch mutation shares.
+trait DispatchOutcome {
+    fn rejected(reason: String) -> Self;
+    fn authority_changed(reason: String) -> Self;
+    fn unknown(reason: String) -> Self;
+}
+
+macro_rules! dispatch_outcome {
+    ($($outcome:ty),*) => {$(
+        impl DispatchOutcome for $outcome {
+            fn rejected(reason: String) -> Self {
+                Self::Rejected(reason)
+            }
+            fn authority_changed(reason: String) -> Self {
+                Self::AuthorityChanged(reason)
+            }
+            fn unknown(reason: String) -> Self {
+                Self::Unknown(reason)
+            }
+        }
+    )*};
+}
+dispatch_outcome!(PostOutcome, QuestionOutcome);
+
+async fn settle<O: DispatchOutcome>(
     cancelled: impl Future<Output = ()>,
-    exchange: impl AsyncFnOnce(&mut PostProgress) -> Result<()>,
-) -> PostOutcome {
-    let mut progress = PostProgress::BeforeDispatch;
+    exchange: impl AsyncFnOnce(&mut Progress<O>) -> Result<()>,
+) -> O {
+    let mut progress = Progress::BeforeDispatch;
     let result = tokio::select! {
         biased;
-        _ = cancelled => Err(anyhow::anyhow!("foreground SSH post cancelled")),
+        _ = cancelled => Err(anyhow::anyhow!("foreground SSH request cancelled")),
         result = exchange(&mut progress) => result,
     };
     progress.finish(result)
 }
 
-impl PostProgress {
-    fn finish(self, result: Result<()>) -> PostOutcome {
+impl<O: DispatchOutcome> Progress<O> {
+    fn finish(self, result: Result<()>) -> O {
         match self {
             Self::Resolved(outcome) => outcome,
             Self::BeforeDispatch => {
-                let error = result.expect_err("the post exchange completed without a receipt");
-                if error.is::<AuthorityChanged>() {
-                    PostOutcome::AuthorityChanged(format!("{error:#}"))
+                let error = result.expect_err("the exchange completed without a receipt");
+                let changed = error.is::<AuthorityChanged>();
+                let reason = format!("{error:#}");
+                if changed {
+                    O::authority_changed(reason)
                 } else {
-                    PostOutcome::Rejected(format!("{error:#}"))
+                    O::rejected(reason)
                 }
             }
             Self::Dispatched => {
-                let error = result.expect_err("the post exchange completed without a receipt");
-                PostOutcome::Unknown(format!("{error:#}"))
+                let error = result.expect_err("the exchange completed without a receipt");
+                O::unknown(format!("{error:#}"))
             }
         }
     }
+}
+
+/// The outcome of a failure reply to a dispatched mutation, or the reply if it isn't one.
+fn refused<O: DispatchOutcome>(response: Response) -> Result<Response, O> {
+    if response.ok || response.result.is_some() {
+        return Ok(response);
+    }
+    let diagnostic = response
+        .error
+        .unwrap_or_else(|| "native request failed".to_owned());
+    Err(match response.failure {
+        Some(RequestFailure::SessionClosing {
+            outcome: RequestOutcome::NotDispatched,
+        }) => O::authority_changed(diagnostic),
+        Some(RequestFailure::Busy { .. }) => O::rejected(diagnostic),
+        // An untyped error can itself be the daemon's fallback after a committed reply
+        // failed to encode. It doesn't prove that nothing was committed.
+        _ => O::unknown(diagnostic),
+    })
 }
 
 fn post_outcome(
@@ -706,20 +1027,10 @@ fn post_outcome(
     post: ChannelPost,
     attachments: &[AttachmentDescriptor],
 ) -> PostOutcome {
-    if !response.ok && response.result.is_none() {
-        let diagnostic = response
-            .error
-            .unwrap_or_else(|| "native post failed".to_owned());
-        return match response.failure {
-            Some(RequestFailure::SessionClosing {
-                outcome: RequestOutcome::NotDispatched,
-            }) => PostOutcome::AuthorityChanged(diagnostic),
-            Some(RequestFailure::Busy { .. }) => PostOutcome::Rejected(diagnostic),
-            // An untyped error can itself be the daemon's fallback after a committed reply
-            // failed to encode. It doesn't prove that nothing posted.
-            _ => PostOutcome::Unknown(diagnostic),
-        };
-    }
+    let response = match refused(response) {
+        Ok(response) => response,
+        Err(outcome) => return outcome,
+    };
     if let Ok(Payload::Channels(ChannelResponse::Posted {
         channel_id: Some(actual),
         message,
@@ -760,6 +1071,8 @@ fn post_outcome(
                 ..MessagePresentation::default()
             },
             attachments: attachments.iter().cloned().map(Into::into).collect(),
+            question_form: None,
+            question_answer: None,
         }));
     }
     PostOutcome::Unknown("unconfirmed native post receipt".to_owned())
@@ -900,6 +1213,7 @@ fn channel_entry(channel: ChannelSummary) -> ChannelEntry {
         id: channel.id,
         name: channel.name,
         direct: channel.direct,
+        open_questions: channel.open_questions,
     }
 }
 
@@ -1036,7 +1350,7 @@ fn history_operation(channel_id: &ChannelId, bound: HistoryBound, limit: u16) ->
         request: ChannelRequest::History {
             supports_attachment_spans: true,
             supports_events: true,
-            supports_questions: false,
+            supports_questions: true,
             channel_id: channel_id.clone(),
             before,
             after,
@@ -1391,6 +1705,7 @@ type WatchEnd<'a> = Pin<&'a mut (dyn Future<Output = anyhow::Error> + Send)>;
 async fn observe_channel(
     client: &mut NativeClient<'_>,
     channel_id: &ChannelId,
+    retained: &[MessageId],
     updates: &mpsc::Sender<ChannelUpdate>,
     end: WatchEnd<'_>,
 ) -> Result<()> {
@@ -1410,9 +1725,16 @@ async fn observe_channel(
     .await?;
     let mut through = last_post(&page);
     let mut cursor = page.cursor.clone();
+    // Change position through which history already showed every post.
+    let mut covered = cursor.sequence;
+    let stale: Vec<_> = (retained.iter())
+        .filter(|id| !(page.messages.iter()).any(|post| post.presentation.id.as_ref() == Some(*id)))
+        .cloned()
+        .collect();
+    delivery.send(ChannelUpdate::Snapshot(page)).await?;
+    watch_forms(client, &mut delivery, channel_id, stale).await?;
     let mut awaiting_status = delivery.retrying;
     let mut history_has_more = false;
-    delivery.send(ChannelUpdate::Snapshot(page)).await?;
     if !awaiting_status {
         delivery.mark_current().await?;
     }
@@ -1428,15 +1750,15 @@ async fn observe_channel(
                         after: Some(cursor),
                         limit: MAX_PAGE_LIMIT,
                         wait_ms: if awaiting_status { 0 } else { MAX_WAIT_MS },
-                        supports_questions: false,
+                        supports_questions: true,
                     },
                 },
             )
             .await?;
-        let batch = project_changes(response, channel_id, previous)?;
+        let batch = project_changes(response, channel_id, previous, covered)?;
         cursor = batch.cursor;
         // A continued change page can report Active even after closure. History
-        // may advance the cursor past metadata, but only Subscribe settles status.
+        // may cover later posts, but only Subscribe settles status.
         awaiting_status = batch.more;
         let mut remaining = batch.posts;
         // A post contributes one public change. This bounds catch-up by this batch
@@ -1469,7 +1791,7 @@ async fn observe_channel(
                     "native replacement history predates the observed channel changes"
                 );
                 through = last_post(&page);
-                cursor = page.cursor.clone();
+                covered = page.cursor.sequence;
                 history_has_more = false;
                 delivery.send(ChannelUpdate::Snapshot(page)).await?;
                 break;
@@ -1478,12 +1800,14 @@ async fn observe_channel(
             remaining -= count;
             history_has_more = page.next_after.is_some();
             if !history_has_more {
-                // This history snapshot covers every post through its own cursor,
-                // including commits after the subscription reply.
-                cursor = page.cursor.clone();
+                // This history snapshot covers every post through its own cursor, including
+                // commits after the subscription reply. It doesn't show what changed in earlier
+                // forms meanwhile, so the subscription still resumes from its own cursor.
+                covered = page.cursor.sequence;
             }
             delivery.send(ChannelUpdate::Appended(page)).await?;
         }
+        watch_forms(client, &mut delivery, channel_id, batch.forms).await?;
         if batch.closed {
             delivery.send(ChannelUpdate::Closed).await?;
             return Ok(());
@@ -1641,6 +1965,186 @@ async fn watch_history(
     project_history(response, channel_id, bound, limit)
 }
 
+async fn watch_forms(
+    client: &mut NativeClient<'_>,
+    delivery: &mut WatchDelivery<'_>,
+    channel_id: &ChannelId,
+    changed: Vec<MessageId>,
+) -> Result<()> {
+    for id in changed {
+        let response = delivery
+            .read(client, &message_read(channel_id, &id))
+            .await?;
+        if let Some(form) = project_form(response, &id)? {
+            delivery.send(ChannelUpdate::Form(id, form)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Follow the forms waiting in `workspace`, and which of its channels take posts, until the watch
+/// ends.
+///
+/// The catalog lists every workspace of the session. A server that refuses its first page, such as
+/// an older one, is left alone. Later a failure ends the watch, as the last count would go stale.
+async fn observe_channels(
+    client: &mut NativeClient<'_>,
+    workspace: &str,
+    updates: &watch::Sender<Option<WorkspaceChannels>>,
+) -> Result<()> {
+    let mut known = WorkspaceChannels::default();
+    let mut state = CatalogState::Snapshot(None);
+    let mut read = false;
+    loop {
+        let request = match &state {
+            CatalogState::Snapshot(after) => ChannelRequest::CatalogSnapshot {
+                after: after.clone(),
+                limit: MAX_PAGE_LIMIT,
+            },
+            CatalogState::Changes { after, more } => ChannelRequest::CatalogSubscribe {
+                after: after.clone(),
+                limit: MAX_PAGE_LIMIT,
+                wait_ms: if *more { 0 } else { MAX_WAIT_MS },
+            },
+        };
+        let response = match read_catalog(client, &Operation::Channels { request }).await {
+            Ok(response) => response,
+            Err(_) if !read => return std::future::pending().await,
+            Err(error) => return Err(error.context("following the channels")),
+        };
+        read = true;
+        state = match (state, response) {
+            (
+                CatalogState::Snapshot(previous),
+                ChannelResponse::CatalogSnapshot {
+                    channels,
+                    cursor,
+                    next_after,
+                },
+            ) => {
+                let position = |page: &ChannelCatalogPage| {
+                    (page.workspace_id.clone(), page.channel_id.clone())
+                };
+                ensure!(
+                    previous.as_ref().is_none_or(|page| page.cursor == cursor)
+                        && next_after.as_ref().is_none_or(|next| {
+                            next.cursor == cursor
+                                && previous
+                                    .as_ref()
+                                    .is_none_or(|page| position(next) > position(page))
+                        }),
+                    "native channel catalog page did not advance at its baseline"
+                );
+                for channel in channels {
+                    known.take(workspace, channel);
+                }
+                match next_after {
+                    Some(next) => CatalogState::Snapshot(Some(next)),
+                    None => {
+                        updates.send_if_modified(|shown| publish(shown, &known));
+                        CatalogState::Changes {
+                            after: cursor,
+                            more: false,
+                        }
+                    }
+                }
+            }
+            (
+                CatalogState::Changes { after, .. },
+                ChannelResponse::CatalogChanges {
+                    cursor,
+                    changes,
+                    more,
+                },
+            ) => {
+                ensure!(
+                    cursor.store_id == after.store_id
+                        && (cursor.sequence > after.sequence
+                            || cursor == after && changes.is_empty() && !more),
+                    "native channel catalog changes did not advance"
+                );
+                for change in changes {
+                    match change {
+                        ChannelCatalogChange::Upsert { channel } => {
+                            known.take(workspace, channel);
+                        }
+                        ChannelCatalogChange::WorkspaceClosed { workspace_id } => {
+                            if workspace_id == workspace {
+                                known = WorkspaceChannels::default();
+                            }
+                        }
+                    }
+                }
+                updates.send_if_modified(|shown| publish(shown, &known));
+                CatalogState::Changes {
+                    after: cursor,
+                    more,
+                }
+            }
+            (_, ChannelResponse::CatalogReset {}) => {
+                known = WorkspaceChannels::default();
+                CatalogState::Snapshot(None)
+            }
+            _ => bail!("native channel catalog returned an unexpected response"),
+        };
+    }
+}
+
+enum CatalogState {
+    Snapshot(Option<ChannelCatalogPage>),
+    Changes {
+        after: ChannelCatalogCursor,
+        more: bool,
+    },
+}
+
+impl WorkspaceChannels {
+    fn take(&mut self, workspace: &str, channel: ChannelSummary) {
+        if channel.workspace_id != workspace {
+            self.open_forms.remove(&channel.id);
+            self.can_post.remove(&channel.id);
+            return;
+        }
+        (self.can_post).insert(channel.id.clone(), user_can_post(&channel));
+        match channel.open_questions {
+            Some(open) => self.open_forms.insert(channel.id, open),
+            None => self.open_forms.remove(&channel.id),
+        };
+    }
+}
+
+fn publish(shown: &mut Option<WorkspaceChannels>, known: &WorkspaceChannels) -> bool {
+    let changed = shown.as_ref() != Some(known);
+    if changed {
+        *shown = Some(known.clone());
+    }
+    changed
+}
+
+/// Read a catalog page, waiting out any shortage of subscription slots: nothing but a count that
+/// stays as it was depends on it.
+async fn read_catalog(
+    client: &mut NativeClient<'_>,
+    operation: &Operation,
+) -> Result<ChannelResponse> {
+    let mut delay = CATALOG_BUSY_DELAY;
+    loop {
+        let result = timeout(
+            CHANNEL_WATCH_IO_TIMEOUT,
+            client.request(operation, MAX_METADATA),
+        )
+        .await
+        .context("foreground SSH channel catalog deadline expired")?;
+        match result {
+            Err(error) if NativeRejection::is_busy(&error) => {
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2).min(MAX_CATALOG_BUSY_DELAY);
+            }
+            result => return channel_payload(result?),
+        }
+    }
+}
+
 fn last_post(page: &HistoryPage) -> u64 {
     page.messages.last().map_or(0, |post| post.sequence)
 }
@@ -1656,7 +2160,10 @@ fn covers_posts(page: &HistoryPage, through: u64, remaining: u16) -> bool {
 
 struct ChangeBatch {
     cursor: ChannelCursor,
+    /// Posts after the covered position.
     posts: u16,
+    /// Posts whose form changed, each once.
+    forms: Vec<MessageId>,
     more: bool,
     closed: bool,
 }
@@ -1665,6 +2172,7 @@ fn project_changes(
     response: ChannelResponse,
     channel_id: &ChannelId,
     mut previous: u64,
+    covered: u64,
 ) -> Result<ChangeBatch> {
     let ChannelResponse::Changes {
         cursor,
@@ -1686,15 +2194,24 @@ fn project_changes(
         "native subscription returned an invalid continuation"
     );
     let mut posts = 0;
+    let mut forms = Vec::new();
     for change in changes {
         ensure!(
             change.sequence > previous && change.sequence <= cursor.sequence,
             "native subscription returned changes outside the cursor bounds"
         );
-        if change.kind == ChannelChangeKind::Post {
-            posts += 1;
-        }
         previous = change.sequence;
+        match change.kind {
+            ChannelChangeKind::Post if change.sequence > covered => posts += 1,
+            ChannelChangeKind::Question => {
+                let id = (change.message_id)
+                    .context("native subscription omitted the post of a changed form")?;
+                if !forms.contains(&id) {
+                    forms.push(id);
+                }
+            }
+            _ => {}
+        }
     }
     ensure!(
         !more || cursor.sequence == previous,
@@ -1703,6 +2220,7 @@ fn project_changes(
     Ok(ChangeBatch {
         cursor,
         posts,
+        forms,
         more,
         closed,
     })
@@ -1929,6 +2447,8 @@ fn project_history(
                         recipients,
                     },
                     attachments: entry.attachments.into_iter().map(Into::into).collect(),
+                    question_form: entry.question_form,
+                    question_answer: entry.question_answer,
                 }
             })
             .collect(),
@@ -2090,7 +2610,7 @@ mod tests {
                 }),
                 limit: MAX_PAGE_LIMIT,
                 wait_ms,
-                supports_questions: false,
+                supports_questions: true,
             },
         }
     }
@@ -2190,6 +2710,7 @@ mod tests {
                     (Operation::Roles { request }, Operation::Roles { request: expected }) => {
                         assert_eq!(request, expected);
                     }
+                    (Operation::Inspect, Operation::Inspect) => {}
                     (actual, expected) => {
                         panic!("unexpected native operation {actual:?}; expected {expected:?}")
                     }
@@ -2224,12 +2745,20 @@ mod tests {
     async fn watch_script(
         steps: impl IntoIterator<Item = (Operation, Response)>,
     ) -> Vec<ChannelUpdate> {
+        rewatch_script(steps, Vec::new()).await
+    }
+
+    /// A watch that retains the posts `retained` from an earlier one.
+    async fn rewatch_script(
+        steps: impl IntoIterator<Item = (Operation, Response)>,
+        retained: Vec<MessageId>,
+    ) -> Vec<ChannelUpdate> {
         channel_script(steps, async |client| {
             let (updates, mut inbox) = mpsc::channel(1);
             let channel_id = ChannelId(WATCH_CHANNEL.into());
             let observe = async move {
                 let end = pin!(std::future::pending());
-                observe_channel(client, &channel_id, &updates, end).await
+                observe_channel(client, &channel_id, &retained, &updates, end).await
             };
             let receive = async {
                 let mut received = Vec::new();
@@ -2482,11 +3011,17 @@ mod tests {
                     history_reply(head, retained, None),
                 )
             });
-            // Only metadata follows the first change page. History covers all
-            // posts at head, so confirm closure there without replaying metadata.
+            // Only metadata follows the first change page. History covers all posts at head,
+            // but not the forms that changed since, so the subscription goes on from its page.
             let final_status = (
-                subscribe_after(head, 0),
-                read_success(changes(WATCH_CHANNEL, head, &[], false, Closed)),
+                subscribe_after(first_page, 0),
+                read_success(changes(
+                    WATCH_CHANNEL,
+                    head,
+                    &[(head, Settings)],
+                    false,
+                    Closed,
+                )),
             );
             let received =
                 watch_script(steps.into_iter().chain(replacement).chain([final_status])).await;
@@ -2541,7 +3076,7 @@ mod tests {
             ];
             let final_poll = (status == Active).then(|| {
                 (
-                    subscribe_after(14, MAX_WAIT_MS),
+                    subscribe_after(13, MAX_WAIT_MS),
                     read_success(changes(WATCH_CHANNEL, 14, &[], false, Closed)),
                 )
             });
@@ -2773,15 +3308,15 @@ mod tests {
     fn post_outcome_follows_dispatch_and_receipt_not_cleanup() {
         let timeout = || Err(anyhow::anyhow!("deadline expired"));
         assert!(matches!(
-            PostProgress::BeforeDispatch.finish(timeout()),
+            Progress::BeforeDispatch.finish(timeout()),
             PostOutcome::Rejected(_)
         ));
         assert!(matches!(
-            PostProgress::BeforeDispatch.finish(Err(AuthorityChanged("session changed").into())),
+            Progress::BeforeDispatch.finish(Err(AuthorityChanged("session changed").into())),
             PostOutcome::AuthorityChanged(_)
         ));
         assert!(matches!(
-            PostProgress::Dispatched.finish(timeout()),
+            Progress::Dispatched.finish(timeout()),
             PostOutcome::Unknown(_)
         ));
     }
@@ -2796,9 +3331,11 @@ mod tests {
             attachments: Vec::new(),
             attachment_spans: Vec::new(),
             mention_spans: Vec::new(),
+            question_form: None,
+            question_answer: None,
         };
         assert!(matches!(
-            PostProgress::Resolved(PostOutcome::Accepted(Box::new(accepted)))
+            Progress::Resolved(PostOutcome::Accepted(Box::new(accepted)))
                 .finish(Err(anyhow::anyhow!("could not detach"))),
             PostOutcome::Accepted(message) if message.sequence == 4
         ));
@@ -2807,8 +3344,8 @@ mod tests {
     #[tokio::test]
     async fn cancelling_post_cleanup_keeps_the_verified_receipt() {
         let (stop, cancelled) = tokio::sync::oneshot::channel();
-        let outcome = settle_post(async { cancelled.await.unwrap() }, async |progress| {
-            *progress = PostProgress::Resolved(PostOutcome::Accepted(Box::new(MessageEntry {
+        let outcome = settle(async { cancelled.await.unwrap() }, async |progress| {
+            *progress = Progress::Resolved(PostOutcome::Accepted(Box::new(MessageEntry {
                 author: "Author".into(),
                 text: "exact text".into(),
                 sequence: 4,
@@ -2816,6 +3353,8 @@ mod tests {
                 attachments: Vec::new(),
                 attachment_spans: Vec::new(),
                 mention_spans: Vec::new(),
+                question_form: None,
+                question_answer: None,
             })));
             stop.send(()).unwrap();
             std::future::pending().await
@@ -3164,6 +3703,7 @@ mod tests {
             name: "#team".into(),
             direct: false,
             can_post: true,
+            open_questions: None,
         };
         let member = |id: &str| ChannelRosterEntry {
             participant: Participant {
@@ -3437,7 +3977,7 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            PostProgress::BeforeDispatch.finish(exhausted.map(|_| ())),
+            Progress::BeforeDispatch.finish(exhausted.map(|_| ())),
             PostOutcome::Rejected(_)
         ));
 
@@ -3452,7 +3992,7 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            PostProgress::BeforeDispatch.finish(retired.map(|_| ())),
+            Progress::BeforeDispatch.finish(retired.map(|_| ())),
             PostOutcome::AuthorityChanged(_)
         ));
     }
@@ -3526,14 +4066,533 @@ mod tests {
         }
     }
 
+    fn form(revision: u64, state: QuestionState) -> Box<QuestionForm> {
+        Box::new(QuestionForm {
+            questions: vec![Question {
+                id: "ship".into(),
+                ask: "Ship it?".into(),
+                kind: QuestionKind::YesNo,
+                options: Vec::new(),
+                other: true,
+                optional: false,
+            }],
+            fallback_start: 8,
+            state,
+            revision,
+            author_departed: false,
+        })
+    }
+
+    fn with_form(sequence: u64, form: Option<Box<QuestionForm>>) -> ChannelMessage {
+        let ChannelResponse::History { mut messages, .. } =
+            history(WATCH_CHANNEL, &[sequence], None, None)
+        else {
+            unreachable!();
+        };
+        let mut message = messages.pop().unwrap();
+        message.message.author.kind = ParticipantKind::Agent;
+        message.message.intent = PostIntent::Question;
+        message.question_form = form;
+        message
+    }
+
+    fn form_read(sequence: u64) -> Operation {
+        message_read(
+            &ChannelId(WATCH_CHANNEL.into()),
+            &MessageId(format!("message-{sequence}")),
+        )
+    }
+
+    fn form_reply(sequence: u64, form: Option<Box<QuestionForm>>) -> Response {
+        read_success(ChannelResponse::Message {
+            message: Box::new(with_form(sequence, form)),
+        })
+    }
+
+    fn form_changes(
+        sequence: u64,
+        posts: &[u64],
+        forms: &[(u64, u64)],
+        status: ChannelSubscriptionStatus,
+    ) -> Response {
+        let posts: Vec<_> = (posts.iter())
+            .map(|&sequence| (sequence, ChannelChangeKind::Post))
+            .collect();
+        let mut response = changes(WATCH_CHANNEL, sequence, &posts, false, status);
+        let ChannelResponse::Changes { changes, .. } = &mut response else {
+            unreachable!();
+        };
+        changes.extend(forms.iter().map(|&(sequence, post)| ChannelChange {
+            sequence,
+            kind: ChannelChangeKind::Question,
+            message_id: Some(MessageId(format!("message-{post}"))),
+        }));
+        changes.sort_by_key(|change| change.sequence);
+        read_success(response)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_form_is_read_once_even_when_history_already_passed_its_change() {
+        use ChannelSubscriptionStatus::{Active, Closed};
+        let dismissed = form(14, QuestionState::Dismissed { at_ms: 1 });
+        let received = watch_script([
+            (
+                history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                history_reply(10, &[5], None),
+            ),
+            (
+                subscribe_after(10, MAX_WAIT_MS),
+                form_changes(11, &[11], &[], Active),
+            ),
+            // Another post and two changes of post 2 commit before this read.
+            (
+                history_read(HistoryBound::After(5), 1),
+                history_reply(14, &[6], None),
+            ),
+            (
+                subscribe_after(11, MAX_WAIT_MS),
+                form_changes(14, &[12], &[(13, 2), (14, 2)], Active),
+            ),
+            (form_read(2), form_reply(2, Some(dismissed.clone()))),
+            (
+                subscribe_after(14, MAX_WAIT_MS),
+                form_changes(14, &[], &[], Closed),
+            ),
+        ])
+        .await;
+        let [
+            ChannelUpdate::Snapshot(_),
+            ChannelUpdate::Current,
+            ChannelUpdate::Appended(page),
+            ChannelUpdate::Form(id, read),
+            ChannelUpdate::Closed,
+        ] = received.as_slice()
+        else {
+            panic!("unexpected watch updates: {received:?}");
+        };
+        assert_eq!(last_post(page), 6);
+        assert_eq!((id.as_ref(), read.revision), ("message-2", 14));
+        assert_eq!(read.state, dismissed.state);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forms_kept_from_an_earlier_watch_are_read_before_it_is_current() {
+        let answered = form(
+            9,
+            QuestionState::Withdrawn {
+                at_ms: 1,
+                reason: None,
+            },
+        );
+        let id = |sequence| MessageId(format!("message-{sequence}"));
+        let received = rewatch_script(
+            [
+                (
+                    history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                    history_reply(10, &[5], None),
+                ),
+                (form_read(2), busy()),
+                (form_read(2), form_reply(2, Some(answered))),
+                // The server was downgraded meanwhile.
+                (form_read(3), form_reply(3, None)),
+                (
+                    subscribe_after(10, 0),
+                    form_changes(10, &[], &[], ChannelSubscriptionStatus::Active),
+                ),
+                (
+                    subscribe_after(10, MAX_WAIT_MS),
+                    form_changes(10, &[], &[], ChannelSubscriptionStatus::Closed),
+                ),
+            ],
+            vec![id(2), id(3), id(5)],
+        )
+        .await;
+        assert!(
+            matches!(
+                received.as_slice(),
+                [
+                    ChannelUpdate::Snapshot(_),
+                    ChannelUpdate::Retrying,
+                    ChannelUpdate::Form(..),
+                    ChannelUpdate::Current,
+                    ChannelUpdate::Closed,
+                ]
+            ),
+            "{received:?}"
+        );
+    }
+
+    #[test]
+    fn a_form_change_must_name_its_post() {
+        let response = changes(
+            "selected",
+            11,
+            &[(11, ChannelChangeKind::Question)],
+            false,
+            ChannelSubscriptionStatus::Active,
+        );
+        assert!(project_changes(response, &ChannelId("selected".into()), 10, 10).is_err());
+    }
+
+    fn catalog_cursor(sequence: u64) -> ChannelCatalogCursor {
+        ChannelCatalogCursor {
+            store_id: "store".into(),
+            sequence,
+        }
+    }
+
+    fn summary(workspace: &str, id: &str, count: u32) -> ChannelSummary {
+        let ChannelResponse::Listed { mut channels, .. } = listed(&[(workspace, id)], None) else {
+            unreachable!();
+        };
+        let mut channel = channels.pop().unwrap();
+        channel.last_sequence = 9;
+        channel.open_questions = (count != 0).then(|| OpenQuestions {
+            count,
+            oldest: MessageId("message-4".into()),
+            oldest_sequence: 4,
+            needs_attention: true,
+        });
+        channel
+    }
+
+    fn catalog_read(after: Option<ChannelCatalogPage>) -> Operation {
+        Operation::Channels {
+            request: ChannelRequest::CatalogSnapshot {
+                after,
+                limit: MAX_PAGE_LIMIT,
+            },
+        }
+    }
+
+    fn catalog_follow(sequence: u64) -> Operation {
+        Operation::Channels {
+            request: ChannelRequest::CatalogSubscribe {
+                after: catalog_cursor(sequence),
+                limit: MAX_PAGE_LIMIT,
+                wait_ms: MAX_WAIT_MS,
+            },
+        }
+    }
+
+    fn upserts(sequence: u64, channels: Vec<ChannelSummary>) -> Response {
+        read_success(ChannelResponse::CatalogChanges {
+            cursor: catalog_cursor(sequence),
+            changes: (channels.into_iter())
+                .map(|channel| ChannelCatalogChange::Upsert { channel })
+                .collect(),
+            more: false,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_forms_follow_the_catalog_of_their_own_workspace() {
+        let next = ChannelCatalogPage {
+            cursor: catalog_cursor(5),
+            workspace_id: "workspace".into(),
+            channel_id: ChannelId("desk".into()),
+        };
+        let (sender, receiver) = watch::channel(None);
+        let mut seen = receiver.clone();
+        let steps = [
+            (catalog_read(None), busy()),
+            (
+                catalog_read(None),
+                read_success(ChannelResponse::CatalogSnapshot {
+                    channels: vec![summary("other", "far", 3), summary("workspace", "desk", 2)],
+                    cursor: catalog_cursor(5),
+                    next_after: Some(next.clone()),
+                }),
+            ),
+            (
+                catalog_read(Some(next)),
+                read_success(ChannelResponse::CatalogSnapshot {
+                    channels: vec![summary("workspace", "team", 1)],
+                    cursor: catalog_cursor(5),
+                    next_after: None,
+                }),
+            ),
+            (
+                catalog_follow(5),
+                upserts(
+                    6,
+                    vec![summary("workspace", "desk", 0), summary("other", "far", 4)],
+                ),
+            ),
+            (catalog_follow(6), read_rejection(None)),
+        ];
+        let counts = |channels: &Option<WorkspaceChannels>| {
+            let forms = channels.iter().flat_map(|channels| &channels.open_forms);
+            let mut counts: Vec<_> = forms.map(|(id, open)| (id.0.clone(), open.count)).collect();
+            counts.sort();
+            counts
+        };
+        let first = channel_script(steps, async |client| {
+            let follow = observe_channels(client, "workspace", &sender);
+            let first = async {
+                seen.changed().await.unwrap();
+                counts(&seen.borrow_and_update())
+            };
+            let (ended, first) = tokio::join!(follow, first);
+            assert!(ended.is_err(), "a count that can't be followed went stale");
+            first
+        })
+        .await;
+        assert_eq!(first, [("desk".into(), 2), ("team".into(), 1)]);
+        assert_eq!(counts(&receiver.borrow()), [("team".into(), 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_without_a_catalog_doesnt_end_the_watch() {
+        let (sender, receiver) = watch::channel(None);
+        let waited = channel_script(
+            [(catalog_read(None), read_rejection(None))],
+            async |client| {
+                timeout(
+                    Duration::from_secs(1),
+                    observe_channels(client, "workspace", &sender),
+                )
+                .await
+            },
+        )
+        .await;
+        assert!(waited.is_err() && receiver.borrow().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_catalog_says_when_a_channel_stops_taking_posts() {
+        let (sender, receiver) = watch::channel(None);
+        let steps = [
+            (
+                catalog_read(None),
+                read_success(ChannelResponse::CatalogSnapshot {
+                    channels: vec![
+                        summary("other", "far", 0),
+                        summary("workspace", WATCH_CHANNEL, 1),
+                    ],
+                    cursor: catalog_cursor(5),
+                    next_after: None,
+                }),
+            ),
+            (
+                catalog_follow(5),
+                upserts(6, vec![archived(summary("workspace", WATCH_CHANNEL, 1))]),
+            ),
+            (catalog_follow(6), read_rejection(None)),
+        ];
+        let mut seen = receiver.clone();
+        let posting = |channels: &Option<WorkspaceChannels>| {
+            let channels = channels.as_ref().expect("read");
+            (
+                channels.can_post.len(),
+                channels.can_post[&ChannelId(WATCH_CHANNEL.into())],
+            )
+        };
+        let first = channel_script(steps, async |client| {
+            let first = async {
+                seen.changed().await.unwrap();
+                posting(&seen.borrow_and_update())
+            };
+            tokio::join!(observe_channels(client, "workspace", &sender), first).1
+        })
+        .await;
+        assert_eq!(first, (1, true));
+        assert_eq!(posting(&receiver.borrow()), (1, false));
+    }
+
+    fn archived(mut channel: ChannelSummary) -> ChannelSummary {
+        channel.role_thread = Some(bkpr_protocol::roles::RoleThread {
+            role: bkpr_protocol::roles::WorkspaceRole::Coordinator,
+            archived: true,
+        });
+        channel
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_dispatched_to_a_channel_that_became_read_only() {
+        let answer = Operation::Channels {
+            request: ChannelRequest::ResolveQuestion {
+                channel_id: ChannelId(WATCH_CHANNEL.into()),
+                message_id: MessageId("message-4".into()),
+                idempotency_key: "key".into(),
+                action: QuestionAction::Answer {
+                    answers: Default::default(),
+                },
+            },
+        };
+        for operation in [answer, dismissal()] {
+            let registry = serde_json::json!({
+                "registry": { "workspaces": [{ "id": "workspace" }] }
+            });
+            let steps = [
+                (
+                    Operation::Inspect,
+                    Response {
+                        result: Some(Payload::Control(registry)),
+                        ..read_success(ChannelResponse::CatalogReset {})
+                    },
+                ),
+                (
+                    channel_list("workspace", None),
+                    read_success(ChannelResponse::Listed {
+                        channels: vec![archived(summary("workspace", WATCH_CHANNEL, 1))],
+                        next_after: None,
+                    }),
+                ),
+            ];
+            let selected = ChannelEntry {
+                workspace_id: "workspace".into(),
+                id: ChannelId(WATCH_CHANNEL.into()),
+                name: "Display".into(),
+                direct: false,
+                can_post: true,
+                open_questions: None,
+            };
+            let outcome = channel_script(steps, async |client| {
+                settle(std::future::pending(), async |progress| {
+                    decide(
+                        client,
+                        &selected,
+                        &MessageId("message-4".into()),
+                        &operation,
+                        Duration::from_secs(1),
+                        progress,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await;
+            assert!(matches!(outcome, QuestionOutcome::CannotPost(_)));
+        }
+    }
+
+    async fn resolve(steps: Vec<(Operation, Response)>) -> QuestionOutcome {
+        channel_script(steps, async |client| {
+            settle(std::future::pending(), async |progress| {
+                dispatch_question(
+                    client,
+                    &ChannelId(WATCH_CHANNEL.into()),
+                    &MessageId("message-4".into()),
+                    &dismissal(),
+                    Duration::from_secs(1),
+                    progress,
+                )
+                .await
+            })
+            .await
+        })
+        .await
+    }
+
+    fn dismissal() -> Operation {
+        Operation::Channels {
+            request: ChannelRequest::ResolveQuestion {
+                channel_id: ChannelId(WATCH_CHANNEL.into()),
+                message_id: MessageId("message-4".into()),
+                idempotency_key: "key".into(),
+                action: QuestionAction::Dismiss {},
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_decision_is_dispatched_once_and_settled_only_by_its_own_receipt() {
+        let open = || {
+            (
+                form_read(4),
+                form_reply(4, Some(form(1, QuestionState::Open))),
+            )
+        };
+        let receipt = |message: &str, accepted| {
+            let receipt = bkpr_protocol::channels::QuestionReceipt {
+                channel_id: ChannelId(WATCH_CHANNEL.into()),
+                message_id: MessageId(message.into()),
+                accepted,
+                state: QuestionState::Dismissed { at_ms: 7 },
+                revision: 12,
+                author_departed: true,
+                wake_count: 0,
+            };
+            (
+                dismissal(),
+                read_success(ChannelResponse::QuestionResolved { receipt }),
+            )
+        };
+        for expected in [true, false] {
+            let outcome = resolve(vec![open(), receipt("message-4", expected)]).await;
+            let QuestionOutcome::Resolved {
+                accepted,
+                woken,
+                status,
+            } = outcome
+            else {
+                panic!("unexpected outcome {outcome:?}");
+            };
+            assert_eq!((accepted, woken), (expected, false));
+            assert_eq!((status.revision, status.author_departed), (12, true));
+        }
+        let outcome = resolve(vec![open(), receipt("message-5", true)]).await;
+        assert!(matches!(outcome, QuestionOutcome::Unknown(_)));
+        let outcome = resolve(vec![open(), (dismissal(), read_rejection(None))]).await;
+        assert!(matches!(outcome, QuestionOutcome::Unknown(_)));
+        let outcome = resolve(vec![open(), (dismissal(), busy())]).await;
+        assert!(matches!(outcome, QuestionOutcome::Rejected(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_older_server_is_recognized_before_anything_is_dispatched() {
+        let outcome = resolve(vec![(form_read(4), form_reply(4, None))]).await;
+        assert!(matches!(outcome, QuestionOutcome::Rejected(reason)
+            if reason == QUESTIONS_UNSUPPORTED));
+    }
+
+    #[test]
+    fn history_keeps_forms_and_answers_with_their_posts() {
+        let asked = form(3, QuestionState::Open);
+        let answers = QuestionAnswers::from([(
+            "ship".into(),
+            QuestionAnswer {
+                selected: vec![ANSWER_YES.into()],
+                ..QuestionAnswer::default()
+            },
+        )]);
+        let mut response = history(WATCH_CHANNEL, &[4, 5], None, None);
+        let ChannelResponse::History { messages, .. } = &mut response else {
+            unreachable!();
+        };
+        let answer = Box::new(AnsweredQuestion {
+            question: MessageId("message-4".into()),
+            question_sequence: 4,
+            asker: messages[0].message.author.clone(),
+            answers,
+        });
+        messages[0].question_form = Some(asked.clone());
+        messages[1].question_answer = Some(answer.clone());
+        let page = project_history(
+            response,
+            &ChannelId(WATCH_CHANNEL.into()),
+            HistoryBound::Latest,
+            MAX_PAGE_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(page.messages[0].question_form, Some(asked));
+        assert_eq!(page.messages[1].question_answer, Some(answer));
+    }
+
     #[test]
     fn subscriptions_accept_filtered_positions_and_final_posts() {
         use ChannelChangeKind::{Post, Settings};
         use ChannelSubscriptionStatus::{Active, Closed};
 
         let channel = ChannelId("selected".into());
-        let idle =
-            project_changes(changes("selected", 12, &[], false, Active), &channel, 10).unwrap();
+        let idle = project_changes(
+            changes("selected", 12, &[], false, Active),
+            &channel,
+            10,
+            10,
+        )
+        .unwrap();
         assert_eq!(
             (idle.cursor.sequence, idle.posts, idle.closed),
             (12, 0, false)
@@ -3541,6 +4600,7 @@ mod tests {
         let final_page = project_changes(
             changes("selected", 21, &[(15, Settings), (19, Post)], false, Closed),
             &channel,
+            12,
             12,
         )
         .unwrap();
@@ -3568,7 +4628,7 @@ mod tests {
             changes("selected", 12, &[(12, Post), (11, Post)], false, Active),
             changes("selected", 12, &[(11, Post)], true, Active),
         ] {
-            assert!(project_changes(response, &channel, 10).is_err());
+            assert!(project_changes(response, &channel, 10, 10).is_err());
         }
     }
 

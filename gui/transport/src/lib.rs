@@ -53,7 +53,8 @@ mod usage;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use bkpr_protocol::channels::{
-    AttachmentDescriptor, AttachmentId, AttachmentKind, ChannelId, MAX_ATTACHMENTS, PostIntent,
+    AttachmentDescriptor, AttachmentId, AttachmentKind, ChannelId, MAX_ATTACHMENTS, MessageId,
+    PostIntent,
 };
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
 pub use bkpr_protocol::usage::{UsageThresholds, UsageView};
@@ -69,6 +70,12 @@ pub use catalog::{
     CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, SessionListFailed,
     WorkspaceEntry, create_agent, create_shell, list_existing_panes, list_existing_sessions,
     list_managed_harnesses,
+};
+pub use chat::{
+    ANSWER_NO, ANSWER_YES, AnswerError, AnsweredQuestion, OpenForms, OpenQuestions, Question,
+    QuestionAnswer, QuestionAnswers, QuestionDecision, QuestionForm, QuestionKind, QuestionOption,
+    QuestionOutcome, QuestionState, QuestionStatus, WorkspaceChannels, read_question_form,
+    resolve_question,
 };
 pub use chat::{
     AttachmentBytes, AttachmentPreview, AuthorIdentity, ChannelAttachmentSpan, ChannelEntry,
@@ -2037,7 +2044,7 @@ mod tests {
                     supports_file_attachments: true,
                     supports_attachment_spans: true,
                     supports_events: true,
-                    supports_questions: false,
+                    supports_questions: true,
                 }),
                 true,
             ),
@@ -2055,7 +2062,7 @@ mod tests {
                     after: None,
                     limit: 1,
                     wait_ms: 0,
-                    supports_questions: false,
+                    supports_questions: true,
                 }),
                 true,
             ),

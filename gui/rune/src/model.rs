@@ -15,9 +15,9 @@ use crate::terminal::TerminalScreen;
 use bkpr_foreground_transport::{
     AttachmentDescriptor, ChannelEntry, ChannelId, ChannelPage, ChannelRosterEntry, ChannelUpdate,
     ClipboardPending, ConsentAccess, CreationOutcome, Endpoint, HistoryBound, HistoryPage,
-    HostProfile, PaneCatalog, PaneInput, PaneInputOutcome, PaneInputSubmitError, PaneScene,
-    PostOutcome, RoleApproval, SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds,
-    UsageView,
+    HostProfile, MessageId, PaneCatalog, PaneInput, PaneInputOutcome, PaneInputSubmitError,
+    PaneScene, PostOutcome, QuestionDecision, QuestionOutcome, QuestionStatus, RoleApproval,
+    SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds, UsageView, WorkspaceChannels,
 };
 use bkpr_mobile_core::chat_draft::{Composer, POST_UNKNOWN, PostRequest};
 use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster, make_room};
@@ -374,6 +374,8 @@ pub enum Command {
         at: ChannelRef,
         /// Watch generation.
         generation: u64,
+        /// Posts kept from an earlier watch whose forms may have changed since.
+        retained: Vec<MessageId>,
     },
     /// Read one page of channel history.
     History {
@@ -427,6 +429,30 @@ pub enum Command {
         post: PostRequest,
         /// Set when the chat is left; delivery after dispatch is then unknown.
         cancel: Cancellation,
+    },
+    /// Answer or dismiss one form.
+    ResolveQuestion {
+        /// The form's channel.
+        at: ChannelRef,
+        /// This attempt, echoed with its outcome.
+        request: Occurrence,
+        /// The post with the form.
+        post: MessageId,
+        /// What to do with it.
+        decision: QuestionDecision,
+        /// Idempotency key, which only an identical repetition shares.
+        key: String,
+        /// Set when the chat is left; the outcome after dispatch is then unknown.
+        cancel: Cancellation,
+    },
+    /// Read one form again after an attempt with an unknown outcome.
+    CheckQuestion {
+        /// The form's channel.
+        at: ChannelRef,
+        /// This read, echoed with its result.
+        request: Occurrence,
+        /// The post with the form.
+        post: MessageId,
     },
     /// Read and decode an attachment image: a bounded thumbnail or the original.
     Image {
@@ -592,6 +618,13 @@ impl Command {
                 at.channel.id.0,
                 post.attachments.len()
             ),
+            Self::ResolveQuestion {
+                post,
+                decision: QuestionDecision::Dismiss,
+                ..
+            } => format!("dismiss form {}", post.as_ref()),
+            Self::ResolveQuestion { post, .. } => format!("answer form {}", post.as_ref()),
+            Self::CheckQuestion { post, .. } => format!("check form {}", post.as_ref()),
             Self::Image { key, .. } if key.full => format!("open image {}", key.attachment),
             Self::Image { key, .. } => format!("preview {}", key.attachment),
             Self::FindWidgetPrograms => "find widget programs".into(),
@@ -770,6 +803,26 @@ pub enum Event {
         /// Delivery outcome.
         outcome: PostOutcome,
     },
+    /// Outcome of an attempt to answer or dismiss a form of a remote.
+    QuestionResolved {
+        /// Remote ID.
+        remote: String,
+        /// The attempt.
+        request: Occurrence,
+        /// What became of it.
+        outcome: QuestionOutcome,
+    },
+    /// State of a form of a remote, read after an attempt with an unknown outcome.
+    QuestionChecked {
+        /// Remote ID.
+        remote: String,
+        /// The read.
+        request: Occurrence,
+        /// The form's state, or `None` if the post has no form.
+        result: Result<Option<QuestionStatus>, Fault>,
+    },
+    /// The forms waiting in every channel of the workspace, or `None` while unknown.
+    WorkspaceChannels(u64, Option<WorkspaceChannels>),
     /// An image attempt finished; `None` when the attachment has no thumbnail.
     Image(Key, u64, Result<Option<Raster<Pixels>>, LoadError>),
     /// Whether widgets can run here.
@@ -4455,6 +4508,27 @@ impl Model {
             } => {
                 if let Some(chat) = self.chat_of(&remote) {
                     chat.posted(request, outcome);
+                }
+                self.settle_chat(&remote);
+            }
+            Event::QuestionResolved {
+                remote,
+                request,
+                outcome,
+            } => {
+                if let Some(chat) = self.chat_of(&remote) {
+                    let commands = chat.resolved(request, outcome);
+                    self.out.extend(commands);
+                }
+                self.settle_chat(&remote);
+            }
+            Event::QuestionChecked {
+                remote,
+                request,
+                result,
+            } => {
+                if let Some(chat) = self.chat_of(&remote) {
+                    chat.checked(request, result);
                 }
                 self.settle_chat(&remote);
             }

@@ -4,7 +4,9 @@
 //! The front end runs the reads this state asks for and reports their results back.
 
 use crate::chat_history::{History, LiveBatch, LiveChange, PostRows, channel_order};
-use bkpr_foreground_transport::{ChannelEntry, ChannelId, ChannelPage, HistoryBound, HistoryPage};
+use bkpr_foreground_transport::{
+    ChannelEntry, ChannelId, ChannelPage, HistoryBound, HistoryPage, OpenForms, OpenQuestions,
+};
 use std::collections::VecDeque;
 
 const RETAINED_HISTORIES: usize = 3;
@@ -233,6 +235,8 @@ pub struct Reader<R, A, I> {
     pub message_target: Option<ChatTarget>,
     /// A failure without a retry.
     pub notice: Option<String>,
+    /// Forms waiting in the workspace, once the watch reported them.
+    pub open_forms: Option<OpenForms>,
     inactive: VecDeque<ChannelHistory<R, A>>,
 }
 
@@ -250,6 +254,7 @@ impl<R: PostRows, A, I: Default> Default for Reader<R, A, I> {
             target: None,
             message_target: None,
             notice: None,
+            open_forms: None,
             inactive: VecDeque::new(),
         }
     }
@@ -279,7 +284,7 @@ pub enum TargetStep {
     Gone,
 }
 
-const MESSAGE_GONE: &str = "Notification message is no longer available.";
+const MESSAGE_GONE: &str = "That message is no longer available.";
 
 impl<R: PostRows, A, I> Reader<R, A, I> {
     /// A reader that has read nothing yet, of a workspace whose channels in `visited` were visited
@@ -299,6 +304,60 @@ impl<R: PostRows, A, I> Reader<R, A, I> {
         match &mut self.channels {
             Some(channels) => std::mem::take(&mut channels.recent),
             None => std::mem::take(&mut self.visited),
+        }
+    }
+
+    /// Every copy of a channel, listed, visited or open.
+    pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut ChannelEntry> {
+        let listed = self.channels.iter_mut().flat_map(|channels| {
+            (channels.recent.iter_mut())
+                .chain(&mut channels.first.channels)
+                .chain(channels.page.iter_mut().flat_map(|page| &mut page.channels))
+        });
+        listed.chain(&mut self.visited).chain(&mut self.selected)
+    }
+
+    /// The forms waiting in `channel`, if it still takes answers: as the watch last reported them,
+    /// or as it was listed.
+    pub fn open_questions<'a>(&'a self, channel: &'a ChannelEntry) -> Option<&'a OpenQuestions> {
+        if !channel.can_post {
+            return None;
+        }
+        match &self.open_forms {
+            Some(forms) => forms.get(&channel.id),
+            None => channel.open_questions.as_ref(),
+        }
+    }
+
+    /// Look for a post of the open channel, in place of any other and of repeating a failed read.
+    /// Ask [`Reader::advance_target`] next.
+    pub fn seek(&mut self, target: ChatTarget) {
+        self.target = None;
+        self.message_target = Some(target);
+        self.notice = None;
+        if matches!(self.history_lookup, LookupState::Failed(..)) {
+            self.history_lookup = LookupState::Idle;
+        }
+    }
+
+    /// Whether the post looked for turned out to be gone, or couldn't be read.
+    pub fn target_failed(&self) -> bool {
+        (self.message_target.is_none() && self.notice.is_some())
+            || matches!(
+                self.history_lookup,
+                LookupState::Failed(HistoryBound::After(_), _)
+            )
+    }
+
+    /// Give up the post looked for, and what was reported about it.
+    pub fn abandon_target(&mut self) {
+        self.message_target = None;
+        self.notice = None;
+        if matches!(
+            self.history_lookup,
+            LookupState::Failed(HistoryBound::After(_), _)
+        ) {
+            self.history_lookup = LookupState::Idle;
         }
     }
 
@@ -669,6 +728,7 @@ mod tests {
             name: name.into(),
             direct: false,
             can_post: true,
+            open_questions: None,
         }
     }
 

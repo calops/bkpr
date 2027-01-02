@@ -14,6 +14,8 @@ pub mod chat_history;
 pub mod chat_images;
 pub mod chat_markdown;
 #[cfg(feature = "history")]
+pub mod chat_questions;
+#[cfg(feature = "history")]
 pub mod chat_reader;
 #[cfg(feature = "history")]
 pub mod chat_widgets;
