@@ -4,7 +4,7 @@
 use crate::controller::SidebarTarget;
 use crate::metadata::{self, Paragraph, ProjectSpan};
 use crate::project_colors::{ProjectPalette, ProjectSlots};
-use crate::tree::{ChatCatalog, ChatLines, attention_posts};
+use crate::tree::{ChatCatalog, ChatLines, attention_posts, attention_questions};
 use bkpr_protocol::{CiRefreshTarget, PaneSnapshot, RegistrySnapshot, Size};
 use bkpr_tui_framework::button::State as ButtonState;
 use bkpr_tui_framework::overlay::Placement;
@@ -283,19 +283,42 @@ fn chat_content(chat: Option<&ChatLines>, workspace: &str) -> Content {
             if posts.is_some() && channels > 1 {
                 rows[0].right_or_omit(format!("{channels} channels"), Role::Muted);
             }
+            let questions = attention_questions(&line.channels);
+            if questions != 0 {
+                let noun = if questions == 1 {
+                    "question"
+                } else {
+                    "questions"
+                };
+                rows.push(
+                    Paragraph::new(format!("{questions} open {noun}"), Role::Warning)
+                        .whole_numbers(),
+                );
+            }
             let summary = match (posts, channels) {
-                (Some(1), _) => "1 post needs attention".to_owned(),
-                (Some(posts), _) => format!("{posts} posts need attention"),
-                (None, 1) => "1 channel needs attention".to_owned(),
-                (None, _) => format!("{channels} channels need attention"),
+                (Some(0), _) => None,
+                (Some(1), _) => Some("1 post needs attention".to_owned()),
+                (Some(posts), _) => Some(format!("{posts} posts need attention")),
+                (None, _) if questions != 0 => Some("Unread attention is uncounted".to_owned()),
+                (None, 1) => Some("1 channel needs attention".to_owned()),
+                (None, _) => Some(format!("{channels} channels need attention")),
             };
-            rows.push(Paragraph::new(summary, Role::Warning).whole_numbers());
+            if let Some(summary) = summary {
+                rows.push(Paragraph::new(summary, Role::Warning).whole_numbers());
+            }
             rows.push(Paragraph::new("", Role::Panel));
             rows.extend(line.channels.iter().map(|channel| {
                 let mut row = Paragraph::new(&channel.name, Role::Panel);
-                match channel.posts {
-                    Some(posts) => row.right_whole(posts.to_string(), Role::Warning),
-                    None => row.right_whole("uncounted", Role::Muted),
+                match (channel.questions, channel.posts) {
+                    (0, Some(posts)) => row.right_whole(posts.to_string(), Role::Warning),
+                    (0, None) => row.right_whole("uncounted", Role::Muted),
+                    (questions, Some(0)) => row.right_whole(format!("{questions}q"), Role::Warning),
+                    (questions, Some(posts)) => {
+                        row.right_whole(format!("{questions}q · {posts}"), Role::Warning)
+                    }
+                    (questions, None) => {
+                        row.right_whole(format!("{questions}q · uncounted"), Role::Warning)
+                    }
                 }
                 row
             }));
@@ -1305,7 +1328,8 @@ mod tests {
                         .iter()
                         .map(|(name, posts)| ChannelAttention {
                             name: (*name).into(),
-                            posts: std::num::NonZeroU32::new(*posts),
+                            posts: (*posts != 0).then_some(*posts),
+                            questions: 0,
                         })
                         .collect(),
                     ..Default::default()

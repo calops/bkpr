@@ -49,6 +49,12 @@ pub enum Context {
     LocalPath,
     /// Read-only member list for the selected channel.
     ChatMembers,
+    /// The transcript owns keyboard focus for a question form or answer link.
+    ChatQuestion,
+    /// A remotely resolved form remains the keyboard owner until the user leaves it.
+    ChatQuestionReview,
+    /// Composer focus returned automatically after a question submission.
+    ChatComposerResumed,
     /// Chat command completion, using the same bindings as mentions.
     ChatSlash,
     /// An anchored chat dropdown owns choice navigation.
@@ -201,6 +207,14 @@ pub enum ChatAction {
     Choose,
     /// Move keyboard focus from the composer to a visible attachment.
     FocusAttachment,
+    /// Reveal the oldest unanswered form in the selected channel.
+    OldestQuestion,
+    /// Give keyboard focus to a visible answer's link to its form.
+    FocusQuestionAnswer,
+    /// Pick the focused radio or checkbox option.
+    QuestionPick,
+    /// Re-arm the composer's Enter binding without sending the draft.
+    ResumeComposer,
     Back,
 }
 
@@ -481,6 +495,10 @@ impl Action {
                 ChatAction::Edit(edit) => Self::Edit(edit).description(context),
                 ChatAction::ChannelChooser if context == Context::ChatChannels => "close chooser",
                 ChatAction::FocusAttachment => "focus posted files",
+                ChatAction::OldestQuestion => "jump to oldest question",
+                ChatAction::FocusQuestionAnswer => "focus answer link",
+                ChatAction::QuestionPick => "pick option",
+                ChatAction::ResumeComposer => "enable Enter to send",
                 ChatAction::ChannelChooser => "choose channel",
                 ChatAction::Choose => match context {
                     Context::ChatAttachment { action } => action,
@@ -489,6 +507,7 @@ impl Action {
                     Context::ChatDropdown => "select agent",
                     Context::ChatAssignment => "assign coordinator",
                     Context::ChatInvite => "invite member",
+                    Context::ChatQuestion => "activate form control or answer link",
                     _ => "open channel",
                 },
                 ChatAction::Back => match context {
@@ -537,6 +556,7 @@ const CHAT_ATTACHMENT: u32 = 1 << 28;
 const LOCAL_PATH: u32 = 1 << 27;
 const USAGE: u32 = 1 << 29;
 const ZOOMED: u32 = 1 << 30;
+const CHAT_QUESTION: u32 = 1 << 31;
 // Shared presentation rows apply wherever their actions are bound.
 const ALL_CONTEXTS: u32 = u32::MAX;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
@@ -593,7 +613,7 @@ impl Context {
             Self::Details => DETAILS,
             Self::ClipboardConsent => CLIPBOARD_CONSENT,
             Self::RoleConsent => ROLE_CONSENT,
-            Self::Chat => CHAT,
+            Self::Chat | Self::ChatComposerResumed => CHAT,
             Self::ChatChannels => CHAT_CHANNELS,
             Self::ChatMention => CHAT_MENTION,
             Self::ChatSlash => CHAT_MENTION,
@@ -604,6 +624,7 @@ impl Context {
             Self::ChatControls => CHAT_CONTROLS,
             Self::LocalPath => LOCAL_PATH,
             Self::ChatMembers => CHAT_MEMBERS,
+            Self::ChatQuestion | Self::ChatQuestionReview => CHAT_QUESTION,
         }
     }
 }
@@ -632,6 +653,23 @@ pub struct Binding {
 impl Binding {
     fn available(self, context: Context) -> bool {
         self.contexts & context.mask() != 0
+            && match (context, self.action) {
+                (Context::ChatComposerResumed, Action::Chat(ChatAction::Send)) => false,
+                (_, Action::Chat(ChatAction::ResumeComposer)) => {
+                    context == Context::ChatComposerResumed
+                }
+                (
+                    Context::ChatQuestionReview,
+                    Action::Chat(
+                        ChatAction::Edit(_)
+                        | ChatAction::Choose
+                        | ChatAction::QuestionPick
+                        | ChatAction::Newline,
+                    )
+                    | Action::Navigate(_),
+                ) => false,
+                _ => true,
+            }
             && !(context == Context::RecoveryDetails
                 && matches!(
                     self.action,
@@ -722,7 +760,7 @@ const fn chat_edit(
     priority: u8,
 ) -> Binding {
     let mut binding = physical(
-        CHAT_COMPOSER,
+        CHAT_COMPOSER | CHAT_QUESTION,
         key,
         modifiers,
         keycap,
@@ -778,6 +816,7 @@ static BINDINGS: &[Binding] = &[
             | CHAT_VIEW
             | CHAT_CONTROLS
             | CHAT_MEMBERS
+            | CHAT_QUESTION
             | LOCAL_PATH,
         "KeyB",
         CTRL,
@@ -788,7 +827,14 @@ static BINDINGS: &[Binding] = &[
     ),
     physical(ZOOMED, "Escape", 0, "Esc", A::ExitZoom, 0, false),
     physical(
-        APPLICATION | SIDEBAR | SESSIONS | HISTORY | CHAT_VIEW | CHAT_CONTROLS | CHAT_MEMBERS,
+        APPLICATION
+            | SIDEBAR
+            | SESSIONS
+            | HISTORY
+            | CHAT_VIEW
+            | CHAT_CONTROLS
+            | CHAT_MEMBERS
+            | CHAT_QUESTION,
         "Space",
         CTRL,
         "Space",
@@ -803,6 +849,87 @@ static BINDINGS: &[Binding] = &[
         "j",
         A::Chat(ChatAction::FocusAttachment),
         6,
+        false,
+    ),
+    physical(
+        CHAT_COMPOSER | CHAT_QUESTION,
+        "KeyQ",
+        ALT,
+        "q",
+        A::Chat(ChatAction::OldestQuestion),
+        6,
+        false,
+    ),
+    physical(
+        CHAT_COMPOSER | CHAT_QUESTION,
+        "KeyY",
+        ALT,
+        "y",
+        A::Chat(ChatAction::FocusQuestionAnswer),
+        7,
+        false,
+    ),
+    physical(
+        CHAT_QUESTION,
+        "Tab",
+        0,
+        "Tab",
+        A::Navigate(N::Next),
+        2,
+        true,
+    ),
+    physical(
+        CHAT_QUESTION,
+        "Tab",
+        SHIFT,
+        "Tab",
+        A::Navigate(N::Previous),
+        3,
+        true,
+    ),
+    physical(
+        CHAT_QUESTION,
+        "ArrowUp",
+        0,
+        "↑",
+        A::Navigate(N::Previous),
+        3,
+        true,
+    ),
+    physical(
+        CHAT_QUESTION,
+        "ArrowDown",
+        0,
+        "↓",
+        A::Navigate(N::Next),
+        2,
+        true,
+    ),
+    physical(
+        CHAT_QUESTION,
+        "Space",
+        0,
+        "Space",
+        A::Chat(ChatAction::QuestionPick),
+        4,
+        false,
+    ),
+    physical(
+        CHAT_QUESTION,
+        "Enter",
+        0,
+        "Enter",
+        A::Chat(ChatAction::Choose),
+        5,
+        false,
+    ),
+    physical(
+        CHAT_QUESTION,
+        "Escape",
+        0,
+        "Esc",
+        A::Chat(ChatAction::Back),
+        0,
         false,
     ),
     physical(
@@ -833,7 +960,16 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_COMPOSER,
+        CHAT,
+        "Escape",
+        0,
+        "Esc",
+        A::Chat(ChatAction::ResumeComposer),
+        1,
+        false,
+    ),
+    physical(
+        CHAT_COMPOSER | CHAT_QUESTION,
         "Enter",
         SHIFT,
         "Enter",
@@ -986,7 +1122,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_VIEW | CHAT_MEMBERS,
+        CHAT_VIEW | CHAT_MEMBERS | CHAT_QUESTION,
         "PageUp",
         0,
         "PgUp",
@@ -995,7 +1131,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CHAT_VIEW | CHAT_MEMBERS,
+        CHAT_VIEW | CHAT_MEMBERS | CHAT_QUESTION,
         "PageDown",
         0,
         "PgDn",
@@ -1003,7 +1139,15 @@ static BINDINGS: &[Binding] = &[
         7,
         true,
     ),
-    physical(CHAT_VIEW, "End", CTRL, "End", A::History(H::Live), 8, false),
+    physical(
+        CHAT_VIEW | CHAT_QUESTION,
+        "End",
+        CTRL,
+        "End",
+        A::History(H::Live),
+        8,
+        false,
+    ),
     physical(
         CHAT_CHANNELS | CHAT_MENTION | CHAT_MEMBERS | CHAT_DROPDOWN,
         "ArrowUp",

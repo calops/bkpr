@@ -1,4 +1,5 @@
 use super::super::roles_ui;
+use super::questions::{self, Focus as QuestionFocus};
 use super::upload::UploadProgress;
 use super::{Active, Anchor, Chat, CopyAction, Draft, Picker, Roster, Send, chat_images};
 use crate::app::inline_widget;
@@ -11,8 +12,9 @@ use bkpr_tui_framework::{
     Rect, Role, Theme, UiSurface,
     button::{Button, State as ButtonState},
     clear,
+    dialog::Face as FormFace,
     dropdown::{Dropdown, Layout as DropdownLayout},
-    graphics_frame, markdown, safe_text, text, text_width, tile, window,
+    form, graphics_frame, markdown, safe_text, text, text_width, tile, window,
 };
 use std::os::fd::BorrowedFd;
 use std::{
@@ -57,6 +59,50 @@ pub(in crate::app) struct Entry {
     file_grid: Vec<Rect>,
     inline_files: Vec<Option<usize>>,
     references: Vec<Reference<String>>,
+    answer_link: Option<AnswerLink>,
+    question_metrics: Option<QuestionMetrics>,
+    history_prefix: Option<usize>,
+}
+
+struct AnswerLink {
+    label: String,
+    failure: Option<String>,
+}
+
+impl AnswerLink {
+    fn caption(&self) -> &str {
+        self.failure.as_deref().unwrap_or(&self.label)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QuestionLayoutKey {
+    width: u16,
+    revision: u64,
+    draft: Option<u64>,
+    writable: bool,
+}
+
+impl QuestionLayoutKey {
+    fn new(
+        width: u16,
+        form: &QuestionForm,
+        draft: Option<&questions::Draft>,
+        writable: bool,
+    ) -> Self {
+        Self {
+            width,
+            revision: form.revision,
+            draft: draft.map(questions::Draft::revision),
+            writable,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QuestionMetrics {
+    key: QuestionLayoutKey,
+    height: usize,
 }
 
 struct Reference<L> {
@@ -152,12 +198,26 @@ impl<L: AsRef<str>> Reference<L> {
 
 impl Entry {
     pub(super) fn new(copy: CopyAction, message: ChannelMessage) -> Self {
+        let body = message
+            .question_form
+            .as_ref()
+            .and_then(|form| message.text.get(..form.fallback_start as usize))
+            .unwrap_or(&message.text);
         let spans = message
             .attachment_spans
             .iter()
             .map(|span| span.start as usize..span.end as usize)
             .collect::<Vec<_>>();
-        let document = markdown::Document::parse_highlighted_with_atoms(&message.text, &spans);
+        let document = markdown::Document::parse_highlighted_with_atoms(body, &spans);
+        let answer_link = message.question_answer.as_ref().map(|answer| {
+            let name = safe_text(&answer.asker.display_name);
+            let name = name.trim();
+            let name = if name.is_empty() { "the agent" } else { name };
+            AnswerLink {
+                label: format!("You answered {name}"),
+                failure: None,
+            }
+        });
         let (files, references) = message
             .attachments
             .iter()
@@ -205,7 +265,83 @@ impl Entry {
             file_grid: Vec::new(),
             references,
             layout: markdown::Layout::default(),
+            answer_link,
+            question_metrics: None,
+            history_prefix: None,
         }
+    }
+
+    pub(super) fn show_answer_details(&mut self) {
+        if let Some(link) = &mut self.answer_link
+            && link.failure.is_none()
+        {
+            link.failure = Some(format!("Question unavailable · {}", link.label));
+            self.width = 0;
+        }
+    }
+
+    pub(super) fn replace_question(&mut self, form: QuestionForm) -> bool {
+        let Some(current) = &mut self.message.question_form else {
+            return false;
+        };
+        if form.revision < current.revision
+            || form.fallback_start != current.fallback_start
+            || form.questions != current.questions
+        {
+            return false;
+        }
+        if current.revision != form.revision
+            || current.state != form.state
+            || current.author_departed != form.author_departed
+        {
+            current.revision = form.revision;
+            current.state = form.state;
+            current.author_departed = form.author_departed;
+            if let Some(metrics) = &mut self.question_metrics {
+                // Keep the prior height to remap the held transcript anchor.
+                metrics.key.width = 0;
+            }
+        }
+        true
+    }
+
+    fn measure_question(
+        &mut self,
+        width: u16,
+        draft: Option<&questions::Draft>,
+        writable: bool,
+        reveal: Option<QuestionReveal>,
+    ) -> Option<(Option<questions::Control>, usize)> {
+        let form = self.message.question_form.as_ref()?;
+        let key = QuestionLayoutKey::new(width, form, draft, writable);
+        let metrics = &mut self.question_metrics;
+        if reveal.is_none() && metrics.is_some_and(|metrics| metrics.key == key) {
+            return None;
+        }
+        questions::with_layout(form, draft, width, writable, |layout| {
+            *metrics = Some(QuestionMetrics {
+                key,
+                height: layout.height(),
+            });
+            match reveal?.control.or_else(|| layout.step(None, false)) {
+                Some(control) => Some((Some(control), layout.focus_row(control)?)),
+                None => Some((None, layout.anchor_row()?)),
+            }
+        })
+    }
+
+    fn question_rows(&self) -> usize {
+        self.question_metrics.map_or(0, |metrics| metrics.height)
+    }
+
+    fn shows_reply(&self) -> bool {
+        self.answer_link.is_none() && self.message.message.reply_to.is_some()
+    }
+
+    fn history_prefix(&self, compact: bool) -> usize {
+        usize::from(self.has_header(compact))
+            + self.meta_rows()
+            + usize::from(self.answer_link.is_some())
     }
 
     pub(super) fn sequence(&self) -> u64 {
@@ -270,14 +406,20 @@ impl Entry {
         self.width = width;
         self.graphics = graphics;
         self.cells = cells;
-        let geometry = &self.geometry;
-        self.document.layout_illustrations(
-            width.into(),
-            cells,
-            graphics,
-            &mut self.layout,
-            |index| geometry.get(index).copied().flatten(),
-        );
+        if self
+            .answer_link
+            .as_ref()
+            .is_none_or(|link| link.failure.is_some())
+        {
+            let geometry = &self.geometry;
+            self.document.layout_illustrations(
+                width.into(),
+                cells,
+                graphics,
+                &mut self.layout,
+                |index| geometry.get(index).copied().flatten(),
+            );
+        }
         tile::pack(
             &mut self.file_grid,
             width,
@@ -288,27 +430,27 @@ impl Entry {
     fn meta_rows(&self) -> usize {
         let meta = &self.message.message;
         usize::from(meta.intent != PostIntent::Note)
-            + usize::from(meta.reply_to.is_some())
+            + usize::from(self.shows_reply())
             + usize::from(!meta.mentions.is_empty())
             + usize::from(meta.role.is_some())
     }
 
     fn text_rows(&self) -> usize {
-        self.layout.len().max(usize::from(self.files.is_empty()))
+        self.layout.len().max(usize::from(
+            self.files.is_empty()
+                && self.answer_link.is_none()
+                && self.message.question_form.is_none(),
+        ))
     }
 
     fn has_header(&self, compact: bool) -> bool {
         compact || self.message.author_model.is_some()
     }
 
-    fn len(&self, compact: bool) -> usize {
-        usize::from(self.has_header(compact))
-            + self.meta_rows()
-            + self.text_rows()
-            + self
-                .file_grid
-                .last()
-                .map_or(0, |item| usize::from(item.y + item.height))
+    fn file_rows(&self) -> usize {
+        self.file_grid
+            .last()
+            .map_or(0, |item| usize::from(item.y + item.height))
     }
 }
 
@@ -404,6 +546,9 @@ pub(super) enum Hit {
     RetryPost,
     Mention(usize),
     Latest,
+    OldestQuestion,
+    QuestionForm(u64),
+    QuestionAnswer(u64),
     Create,
     Manage,
     Members,
@@ -471,6 +616,8 @@ fn button_hit(hit: Hit) -> bool {
                 | Hit::PickerOption(_)
                 | Hit::FileReference(_)
                 | Hit::Widget(_)
+                | Hit::OldestQuestion
+                | Hit::QuestionAnswer(_)
         )
 }
 
@@ -510,6 +657,21 @@ struct Range {
     sequence: u64,
     start: usize,
     len: usize,
+    question: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct QuestionPaint {
+    sequence: u64,
+    entry: usize,
+    view: form::Viewport,
+    key: QuestionLayoutKey,
+}
+
+impl QuestionPaint {
+    fn geometry(self) -> (Rect, usize, QuestionLayoutKey) {
+        (self.view.area, self.view.first_row, self.key)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -754,6 +916,10 @@ pub(super) struct Paint {
     upload_progress: Option<UploadProgress>,
     upload_status: Option<Rect>,
     ranges: Vec<Range>,
+    questions: Vec<QuestionPaint>,
+    pending_question_reveal: Option<QuestionReveal>,
+    initial_question_focus: Option<(u64, questions::Control)>,
+    oldest: Option<(questions::Target, String)>,
     start: usize,
     tail: usize,
     key: Option<PaintKey>,
@@ -780,7 +946,7 @@ struct ControlsPaintKey {
     pointer: Option<(u16, u16)>,
     press: Option<(Rect, Hit)>,
     picker: Option<Picker>,
-    sources: [Option<ImageKey>; 8],
+    sources: [Option<ImageKey>; 10],
 }
 
 #[derive(Clone, Copy)]
@@ -1031,6 +1197,10 @@ impl Default for Paint {
             upload_progress: None,
             upload_status: None,
             ranges: Vec::new(),
+            questions: Vec::new(),
+            pending_question_reveal: None,
+            initial_question_focus: None,
+            oldest: None,
             start: 0,
             tail: 0,
             key: None,
@@ -1150,6 +1320,10 @@ impl Paint {
         self.button_pointer = None;
         self.rendered.clear();
         self.ranges.clear();
+        self.questions.clear();
+        self.pending_question_reveal = None;
+        self.initial_question_focus = None;
+        self.oldest = None;
         self.rows.clear();
         self.completion_capacity = 0;
         self.member_page_rows = 0;
@@ -1211,6 +1385,79 @@ impl Paint {
     pub(super) fn page_rows(&self) -> u16 {
         self.history.height.saturating_sub(1)
     }
+
+    fn question(&self, sequence: u64) -> Option<QuestionPaint> {
+        self.questions
+            .iter()
+            .find(|view| view.sequence == sequence)
+            .copied()
+    }
+
+    fn question_view(&self, sequence: u64) -> Option<form::Viewport> {
+        self.question(sequence).map(|view| view.view)
+    }
+
+    pub(super) fn question_view_current(
+        &self,
+        sequence: u64,
+        form: &QuestionForm,
+        draft: Option<&questions::Draft>,
+        writable: bool,
+    ) -> Option<form::Viewport> {
+        let painted = self.question(sequence)?;
+        let current = QuestionLayoutKey::new(painted.view.area.width, form, draft, writable);
+        (painted.key == current).then_some(painted.view)
+    }
+
+    pub(super) fn question_width(&self, sequence: u64) -> Option<u16> {
+        if let Some(view) = self.question_view(sequence) {
+            return Some(view.area.width);
+        }
+        let index = self
+            .ranges
+            .binary_search_by_key(&sequence, |r| r.sequence)
+            .ok()?;
+        self.ranges[index].question?;
+        Some(history_body(self.history).0.width)
+    }
+
+    pub(super) fn visible_answers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.hits.iter().filter_map(|&(_, hit)| match hit {
+            Hit::QuestionAnswer(sequence) => Some(sequence),
+            _ => None,
+        })
+    }
+
+    pub(super) fn oldest_question(&self) -> Option<&questions::Target> {
+        self.oldest.as_ref().map(|(target, _)| target)
+    }
+
+    pub(super) fn queue_question_reveal(&mut self, sequence: u64) {
+        self.pending_question_reveal = Some(QuestionReveal {
+            sequence,
+            control: None,
+        });
+    }
+
+    pub(super) fn keep_question_control_visible(
+        &mut self,
+        sequence: u64,
+        control: questions::Control,
+    ) {
+        if self
+            .pending_question_reveal
+            .is_none_or(|pending| pending.sequence != sequence || pending.control.is_some())
+        {
+            self.pending_question_reveal = Some(QuestionReveal {
+                sequence,
+                control: Some(control),
+            });
+        }
+    }
+    pub(super) fn clear_question_reveal(&mut self) {
+        self.pending_question_reveal = None;
+    }
+
     pub(super) fn member_page_rows(&self) -> usize {
         self.member_page_rows
     }
@@ -1241,17 +1488,21 @@ impl Paint {
         self.completion_capacity
     }
 
-    pub(super) fn scroll(&mut self, delta: isize) -> Option<(Anchor, bool)> {
-        let start = self.start.saturating_add_signed(delta).min(self.tail);
+    fn anchor_at(&self, start: usize) -> Option<Anchor> {
         let index = self
             .ranges
             .partition_point(|range| range.start <= start)
             .checked_sub(1)?;
         let range = &self.ranges[index];
-        let anchor = Anchor {
+        Some(Anchor {
             sequence: range.sequence,
             line: start - range.start,
-        };
+        })
+    }
+
+    pub(super) fn scroll(&mut self, delta: isize) -> Option<(Anchor, bool)> {
+        let start = self.start.saturating_add_signed(delta).min(self.tail);
+        let anchor = self.anchor_at(start)?;
         let boundary = if delta < 0 {
             start == 0
         } else {
@@ -1259,6 +1510,12 @@ impl Paint {
         };
         if start != self.start {
             self.clear_selection();
+            self.questions.clear();
+            self.hits
+                .retain(|(_, hit)| !matches!(hit, Hit::QuestionForm(_) | Hit::QuestionAnswer(_)));
+            if matches!(self.button_press, Some((_, Hit::QuestionAnswer(_)))) {
+                self.button_press = None;
+            }
         }
         self.start = start;
         Some((anchor, boundary))
@@ -1294,6 +1551,9 @@ impl Paint {
         self.composer_text = None;
         self.upload_status = None;
         self.ranges.clear();
+        self.questions.clear();
+        self.initial_question_focus = None;
+        self.oldest = None;
         self.rendered.clear();
         self.hits.clear();
         self.invalidate_control_faces();
@@ -1867,6 +2127,8 @@ impl Chat {
             }
             use crate::keyguide::ChatAction;
             match hit {
+                Hit::OldestQuestion => return self.jump_oldest_question(true),
+                Hit::QuestionAnswer(sequence) => return self.follow_question_answer(sequence),
                 Hit::Attach => self.start_attach(read_only),
                 Hit::Send => {
                     self.redraw();
@@ -1903,6 +2165,7 @@ impl Chat {
         graphics: &crate::chrome_graphics::ChromeGraphics,
     ) {
         use crate::chrome_graphics::FormControlFace;
+        let attending = self.is_attending() && self.path_prompt.is_none();
         let paint = &mut self.paint;
         let key = ControlsPaintKey {
             pointer: paint.button_pointer,
@@ -1959,27 +2222,84 @@ impl Chat {
                 }
             }
         }
+        let question_focus = paint
+            .key
+            .filter(|key| key.focused && attending && paint.picker_menu.is_none())
+            .and(self.questions.focus);
         for &(rect, hit) in &paint.hits {
-            let Some((index, label)) = hit.button() else {
-                continue;
-            };
-            let state = ButtonState::at(
-                rect,
-                paint.button_pointer,
-                paint.button_press == Some((rect, hit)),
-            );
-            let graphical = place(effects, rect, state, FormControlFace::Action);
-            let presentation = Some((state, graphical));
-            if paint.painted_buttons[index] != presentation {
-                Button::new(label).paint(
-                    &mut paint.surface.frame,
+            if let Some((index, label)) = hit.button() {
+                let state = ButtonState::at(
                     rect,
-                    theme.style(Role::Accent),
-                    state,
-                    graphical,
+                    paint.button_pointer,
+                    paint.button_press == Some((rect, hit)),
                 );
-                paint.painted_buttons[index] = presentation;
+                let graphical = place(effects, rect, state, FormControlFace::Action);
+                let presentation = Some((state, graphical));
+                if paint.painted_buttons[index] != presentation {
+                    Button::new(label).paint(
+                        &mut paint.surface.frame,
+                        rect,
+                        theme.style(Role::Accent),
+                        state,
+                        graphical,
+                    );
+                    paint.painted_buttons[index] = presentation;
+                }
+            } else {
+                let label = match hit {
+                    Hit::OldestQuestion => paint.oldest.as_ref().map(|(_, label)| label.as_str()),
+                    Hit::QuestionAnswer(sequence) => self.active.as_ref().and_then(|active| {
+                        let entries = &active.history.entries;
+                        let index = entries
+                            .binary_search_by_key(&sequence, Entry::sequence)
+                            .ok()?;
+                        entries[index].answer_link.as_ref().map(AnswerLink::caption)
+                    }),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    let mut state = ButtonState::at(
+                        rect,
+                        paint.button_pointer,
+                        paint.button_press == Some((rect, hit)),
+                    );
+                    if let Hit::QuestionAnswer(sequence) = hit
+                        && question_focus == Some(QuestionFocus::Answer(sequence))
+                        && state == ButtonState::Idle
+                    {
+                        state = ButtonState::Hover;
+                    }
+                    let graphical = place(effects, rect, state, FormControlFace::Action);
+                    let button = if hit == Hit::OldestQuestion {
+                        oldest_button(label)
+                    } else {
+                        Button::new(label)
+                    };
+                    button.paint(
+                        &mut paint.surface.frame,
+                        rect,
+                        theme.style(Role::Accent),
+                        state,
+                        graphical,
+                    );
+                }
             }
+        }
+        if let Some(active) = &self.active {
+            paint_question_forms(
+                paint,
+                theme,
+                active,
+                &self.questions,
+                question_focus,
+                |rect, state, face| {
+                    let face = match face {
+                        FormFace::Field { focused } => FormControlFace::Recessed { focused },
+                        FormFace::Choice { choice, .. } => choice.into(),
+                    };
+                    place(effects, rect, state, face)
+                },
+            );
         }
         if !paint.cards.visible.is_empty() {
             let backdrop = paint.key.expect("painted cards").backgrounds[0];
@@ -2506,12 +2826,48 @@ impl Chat {
         let geometry_changed = self.paint.outer != outer || self.paint.surface.frame.size != size;
         if geometry_changed {
             self.cancel_button_press();
+            self.questions.cancel_pointer();
             self.paint.hovered_channel = None;
         }
+        let focused_form = match self.questions.focus {
+            Some(QuestionFocus::Form(sequence)) => Some(sequence),
+            _ => None,
+        };
+        if geometry_changed
+            && focused
+            && let Some(sequence) = focused_form
+            && let Some(control) = self.questions.interaction.focused
+        {
+            self.paint.keep_question_control_visible(sequence, control);
+        }
+        let old_question = focused_form
+            .and_then(|sequence| self.paint.question(sequence))
+            .map(QuestionPaint::geometry);
+        let old_oldest = self.paint.oldest.take();
         let old_history = self.paint.history;
         self.paint.begin(key, theme);
         self.paint.upload_progress = progress;
         let composer_text = self.paint_contents(screen, key, theme);
+        let new_question = focused_form
+            .and_then(|sequence| self.paint.question(sequence))
+            .map(QuestionPaint::geometry);
+        if old_question != new_question || !focused {
+            self.questions.cancel_pointer();
+        }
+        if let Some((sequence, control)) = self.paint.initial_question_focus.take()
+            && focused_form == Some(sequence)
+        {
+            self.questions.interaction.focused = Some(control);
+        }
+        if let Some((rect, hit @ (Hit::OldestQuestion | Hit::QuestionAnswer(_)))) =
+            self.paint.button_press
+            && (!self.paint.hits.contains(&(rect, hit))
+                || (hit == Hit::OldestQuestion
+                    && old_oldest.as_ref().map(|(target, _)| target)
+                        != self.paint.oldest_question()))
+        {
+            self.paint.button_press = None;
+        }
         self.paint.widget.commit();
         self.cancel_stale_image_jobs();
         self.paint.cards.discard_hidden_focus();
@@ -2771,12 +3127,17 @@ impl Chat {
             {
                 let summary = self.catalog.get(id);
                 let unread = summary.is_some_and(|summary| summary.unread_attention);
+                let open_questions = summary.map_or(0, questions::attention_count);
                 let lead = if unread { "!" } else { " " };
                 let name = channel_label(id, summary);
-                let full = format!("{lead}{name}");
+                let full = if open_questions == 0 {
+                    format!("{lead}{name}")
+                } else {
+                    format!("{lead}?{open_questions} {name}")
+                };
                 let bounds = row(body.x, body.y + first_channel + line as u16, body.width);
                 let chosen = list_only && self.list_cursor == index;
-                let role = if unread {
+                let role = if unread || open_questions != 0 {
                     Role::Warning
                 } else if selected == Some(id) {
                     Role::Accent
@@ -3117,11 +3478,14 @@ impl Chat {
         let completion_rows = choice_count.max(1).min(completion_capacity) as u16;
         let completion_at = thread.y + thread.height - completion_rows;
         let status_at = completion_at - status_rows;
+        let history_width = thread.width - history_indent;
+        let open_questions = questions::live_open_questions(summary)
+            .filter(|_| status_at - thread.y > 1 && history_width != 0);
         let history_rect = Rect {
             x: thread.x + history_indent,
             y: thread.y,
-            width: thread.width - history_indent,
-            height: status_at - thread.y,
+            width: history_width,
+            height: status_at - thread.y - u16::from(open_questions.is_some()),
         };
         if history_indent != 0 {
             paint.channels_button(
@@ -3140,7 +3504,7 @@ impl Chat {
                 style.foreground_source = ColorSource::Rgb(style.foreground);
             }
             // Author headings with a model can span both sides of the divider.
-            for y in history_rect.y..status_at {
+            for y in history_rect.y..history_rect.y + history_rect.height {
                 text(&mut paint.surface.frame, column, y, "│", false);
                 style_cells(&mut paint.surface.frame, column, y, 1, &style);
             }
@@ -3158,8 +3522,35 @@ impl Chat {
             history.anchor,
             theme,
             graphics,
+            Some((&self.questions, writing)),
         );
         history.anchor = anchor;
+        if anchor.is_some() && paint.initial_question_focus.is_some() && history.paused_at.is_none()
+        {
+            history.paused_at = Some(history.latest());
+        }
+        if let Some(open) = open_questions {
+            let count = open.count;
+            let mut label = questions::count_label(u64::from(count));
+            if oldest_button(&label).width() > history_width {
+                label = format!("{count} ?");
+                if oldest_button(&label).width() > history_width {
+                    label = count.to_string();
+                }
+            }
+            let width = oldest_button(&label).width().min(history_width);
+            paint.oldest = Some((
+                questions::Target {
+                    sequence: open.oldest_sequence,
+                    id: open.oldest.clone(),
+                },
+                label,
+            ));
+            paint.target(
+                row(thread.x + thread.width - width, status_at - 1, width),
+                Hit::OldestQuestion,
+            );
+        }
         history.visible_through = paint.rendered.last().copied().unwrap_or(0);
         if history.entries.is_empty() && history.error.is_none() && history_rect.height != 0 {
             let label = if history.loaded {
@@ -3169,7 +3560,8 @@ impl Chat {
             };
             let width = text_width(label) as u16;
             let x = thread.x + thread.width.saturating_sub(width) / 2;
-            let y = (thread.y + (thread.height - 1) / 2).min(status_at - 1);
+            let y =
+                (thread.y + (thread.height - 1) / 2).min(history_rect.y + history_rect.height - 1);
             let x = if y == thread.y {
                 x.max(history_rect.x)
             } else {
@@ -3313,7 +3705,9 @@ impl Chat {
                 items,
                 controls,
                 fallback_layout,
-                focused: focused && !self.sends.contains_key(&active.id),
+                focused: focused
+                    && self.questions.focus.is_none()
+                    && !self.sends.contains_key(&active.id),
                 stable_thread: !draft_affects_thread(draft),
             };
             paint.composer = Some(composer);
@@ -3908,6 +4302,69 @@ fn paint_composer(
     }
 }
 
+fn oldest_button(label: &str) -> Button<'_> {
+    Button::icon_caption("↑", label)
+}
+
+#[derive(Clone, Copy)]
+struct QuestionReveal {
+    sequence: u64,
+    // None jumps to the top of the form; a focused control scrolls only as needed.
+    control: Option<questions::Control>,
+}
+
+fn paint_question_forms(
+    paint: &mut Paint,
+    theme: &Theme,
+    active: &Active,
+    questions: &questions::State,
+    focus: Option<QuestionFocus>,
+    mut place: impl FnMut(Rect, ButtonState, FormFace) -> bool,
+) {
+    let Some(key) = paint.key else {
+        return;
+    };
+    if paint.questions.is_empty() {
+        return;
+    }
+    let idle = form::Interaction::default();
+    let frame = &mut paint.surface.frame;
+    if matches!(focus, Some(QuestionFocus::Form(_))) {
+        frame.cursor.visible = false;
+    }
+    let background = card_style(theme, Role::Base, key.backgrounds[0]);
+    for &QuestionPaint {
+        sequence,
+        entry,
+        view,
+        key,
+    } in &paint.questions
+    {
+        let entry = &active.history.entries[entry];
+        let form = entry
+            .message
+            .question_form
+            .as_ref()
+            .expect("visible question");
+        let draft = questions.draft(&active.id, &entry.message.message.id);
+        let interaction = if focus == Some(QuestionFocus::Form(sequence)) && key.writable {
+            &questions.interaction
+        } else {
+            &idle
+        };
+        clear(frame, view.area);
+        for y in view.area.y..view.area.y + view.area.height {
+            style_cells(frame, view.area.x, y, view.area.width, &background);
+        }
+        let cursor = questions::with_layout(form, draft, view.area.width, key.writable, |layout| {
+            layout.paint(frame, view, theme, interaction, &mut place)
+        });
+        if let Some(cursor) = cursor {
+            frame.cursor = cursor;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_history(
     paint: &mut Paint,
@@ -3919,6 +4376,7 @@ fn paint_history(
     mut anchor: Option<Anchor>,
     theme: &Theme,
     graphics: bool,
+    questions: Option<(&questions::State, bool)>,
 ) -> Option<Anchor> {
     let area = paint.history;
     if area.width == 0 || area.height == 0 {
@@ -3937,17 +4395,20 @@ fn paint_history(
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
+    let pending = paint.pending_question_reveal.take();
+    let mut reveal_row = None;
     for (index, entry) in entries.iter_mut().enumerate() {
-        let prefix = usize::from(entry.has_header(compact)) + entry.meta_rows();
-        let old_layout_len = entry.layout.len();
-        let target = anchor
-            .filter(|anchor| {
-                anchor.sequence == entry.sequence()
-                    && anchor.line >= prefix
-                    && anchor.line < prefix + old_layout_len
-            })
-            .map(|anchor| layout_anchor_target(&entry.layout, anchor.line - prefix));
         let sequence = entry.sequence();
+        let prefix = entry.history_prefix(compact);
+        let old_prefix = entry.history_prefix.replace(prefix);
+        let old_text_rows = entry.text_rows();
+        let old_question_rows = entry.question_rows();
+        let target = anchor
+            .filter(|anchor| anchor.sequence == sequence)
+            .and_then(|anchor| {
+                let local = anchor.line.checked_sub(old_prefix?)?;
+                (local < entry.layout.len()).then(|| layout_anchor_target(&entry.layout, local))
+            });
         entry.wrap(
             (width, graphics, cells),
             (revision, inline_widget::has_room(area.height)),
@@ -3958,33 +4419,62 @@ fn paint_history(
                     .rows(inline_widget::Key { sequence, image }, area.height)
             },
         );
-        if let Some(anchor) = anchor
-            .as_mut()
-            .filter(|anchor| anchor.sequence == entry.sequence())
-            && old_layout_len != 0
-            && anchor.line >= prefix
-        {
-            if anchor.line < prefix + old_layout_len {
-                let fallback = anchor.line - prefix;
-                anchor.line = prefix
-                    + resolve_layout_anchor(
-                        &entry.layout,
-                        target.expect("layout anchor target"),
-                        fallback,
-                    );
-            } else {
-                anchor.line = prefix
-                    + entry.layout.len()
-                    + anchor.line.saturating_sub(prefix + old_layout_len);
+        let question_offset = prefix + entry.text_rows();
+        let mut jumped = false;
+        if entry.message.question_form.is_some() {
+            let (draft, writable) = questions.map_or((None, false), |(state, writable)| {
+                (state.draft(channel, &entry.message.message.id), writable)
+            });
+            let reveal = pending.filter(|pending| pending.sequence == sequence);
+            let destination = entry.measure_question(width, draft, writable, reveal);
+            if let Some(reveal) = reveal {
+                paint.initial_question_focus =
+                    destination.and_then(|(control, _)| control.map(|control| (sequence, control)));
+                if reveal.control.is_none() {
+                    let viewport = usize::from(area.height);
+                    let line = match destination {
+                        Some((_, row)) if question_offset + row < viewport => 0,
+                        Some((Some(_), row)) => {
+                            question_offset + (row + 1).saturating_sub(viewport)
+                        }
+                        Some((None, row)) => question_offset + row,
+                        None => question_offset,
+                    };
+                    anchor = Some(Anchor { sequence, line });
+                    jumped = true;
+                } else if let Some((_, row)) = destination {
+                    reveal_row = Some(total + question_offset + row);
+                }
             }
-            let max_line = entry.len(compact) + usize::from(index + 1 < entry_count) - 1;
-            anchor.line = anchor.line.min(max_line);
         }
-        let len = entry.len(compact) + usize::from(index + 1 < entry_count);
+        let question_rows = entry.question_rows();
+        let len = question_offset
+            + question_rows
+            + entry.file_rows()
+            + usize::from(index + 1 < entry_count);
+        if !jumped
+            && let Some(held) = anchor.as_mut().filter(|anchor| anchor.sequence == sequence)
+            && let Some(old_prefix) = old_prefix
+        {
+            let old_question = old_prefix + old_text_rows;
+            held.line = (if let Some(target) = target {
+                prefix + resolve_layout_anchor(&entry.layout, target, held.line - old_prefix)
+            } else if held.line < old_prefix {
+                held.line.min(prefix.saturating_sub(1))
+            } else if held.line < old_question {
+                prefix + (held.line - old_prefix).min(entry.text_rows().saturating_sub(1))
+            } else if held.line < old_question + old_question_rows {
+                question_offset + (held.line - old_question).min(question_rows.saturating_sub(1))
+            } else {
+                question_offset + question_rows + held.line - old_question - old_question_rows
+            })
+            .min(len.saturating_sub(1));
+        }
         paint.ranges.push(Range {
-            sequence: entry.sequence(),
+            sequence,
             start: total,
             len,
+            question: (question_rows != 0).then_some((question_offset, question_rows)),
         });
         total += len;
     }
@@ -4000,7 +4490,7 @@ fn paint_history(
             .or_insert(Some(&author.id));
     }
     paint.tail = total.saturating_sub(area.height as usize);
-    let start = anchor
+    let mut start = anchor
         .and_then(|anchor| {
             paint
                 .ranges
@@ -4010,6 +4500,16 @@ fn paint_history(
         })
         .unwrap_or(paint.tail)
         .min(paint.tail);
+    if let Some(row) = reveal_row {
+        let reveal = start
+            .min(row)
+            .max((row + 1).saturating_sub(usize::from(area.height)))
+            .min(paint.tail);
+        if reveal != start {
+            start = reveal;
+            anchor = paint.anchor_at(start);
+        }
+    }
     paint.start = start;
     let end = start + area.height as usize;
     let first = paint
@@ -4020,6 +4520,7 @@ fn paint_history(
             sequence,
             start: at,
             len,
+            question,
         } = paint.ranges[index];
         if at >= end {
             break;
@@ -4113,7 +4614,9 @@ fn paint_history(
             }
             line += 1;
         }
-        if let Some(reply) = &meta.reply_to {
+        if entry.shows_reply()
+            && let Some(reply) = &meta.reply_to
+        {
             if let Some(y) = relative(line) {
                 let author = entries
                     .iter()
@@ -4164,6 +4667,13 @@ fn paint_history(
                     false,
                     background,
                 );
+            }
+            line += 1;
+        }
+        if let Some(link) = &entry.answer_link {
+            if let Some(y) = relative(line) {
+                let rect = row(x, y, Button::new(link.caption()).width().min(width));
+                paint.target(rect, Hit::QuestionAnswer(sequence));
             }
             line += 1;
         }
@@ -4284,6 +4794,30 @@ fn paint_history(
             }
         }
         line += entry.text_rows();
+        if let Some((offset, height)) = question {
+            let form_start = at + offset;
+            let first = upper.max(form_start);
+            let last = lower.min(form_start + height);
+            if first < last {
+                let view = form::Viewport {
+                    area: Rect {
+                        x,
+                        y: area.y + (first - start) as u16,
+                        width,
+                        height: (last - first) as u16,
+                    },
+                    first_row: first - form_start,
+                };
+                paint.questions.push(QuestionPaint {
+                    sequence,
+                    entry: index,
+                    view,
+                    key: entry.question_metrics.expect("laid out question").key,
+                });
+                paint.target(view.area, Hit::QuestionForm(sequence));
+            }
+            line += height;
+        }
         for (slot, bounds) in entry.file_grid.iter().enumerate() {
             let item_line = line + usize::from(bounds.y);
             if item_line >= end {
@@ -4691,6 +5225,637 @@ mod tests {
         )
     }
 
+    fn question_post(sequence: u64, prefix: &str) -> ChannelMessage {
+        let mut message = attachment_post(sequence, &[]).message;
+        message.message.author = Participant {
+            id: ParticipantId("mira".into()),
+            kind: ParticipantKind::Agent,
+            display_name: "Mira".into(),
+        };
+        message.message.intent = PostIntent::Question;
+        let questions = vec![Question {
+            id: "place".into(),
+            ask: "Where should it go?".into(),
+            kind: QuestionKind::Text,
+            options: Vec::new(),
+            other: true,
+            optional: false,
+        }];
+        let (body, fallback_start) = Question::append_markdown(&questions, prefix).unwrap();
+        message.text = body;
+        message.question_form = Some(Box::new(QuestionForm {
+            questions,
+            fallback_start,
+            state: QuestionState::Open,
+            revision: 1,
+            author_departed: false,
+        }));
+        message
+    }
+
+    fn chat_shows(chat: &Chat, text: &str) -> bool {
+        chat.surface().frame.rows.iter().any(|row| {
+            row.cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+                .contains(text)
+        })
+    }
+
+    #[test]
+    fn only_structured_questions_replace_the_exact_markdown_fallback() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let theme = Theme::default();
+        let mut message = question_post(1, "Café 👋\n\n```json\n{\"questions\":[]}\n```");
+        chat.active.as_mut().unwrap().history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, message.clone())]);
+
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "Café"));
+        assert!(chat_shows(&chat, r#"{"questions":[]}"#));
+        assert!(chat_shows(&chat, "Where should it go?"));
+        assert!(!chat_shows(&chat, "Reply to this message to answer."));
+        assert!(hit_rect(&chat, Hit::QuestionForm(1)).is_some());
+        assert!(chat.surface().frame.cursor.visible);
+        assert!(
+            hit_rect(&chat, Hit::Composer)
+                .unwrap()
+                .contains(chat.surface().frame.cursor.x, chat.surface().frame.cursor.y)
+        );
+
+        message.question_form = None;
+        chat.active.as_mut().unwrap().history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        chat.redraw();
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "Reply to this message to answer."));
+        assert!(hit_rect(&chat, Hit::QuestionForm(1)).is_none());
+    }
+
+    #[test]
+    fn resizing_a_tall_question_keeps_the_focused_editor_caret_visible() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let theme = Theme::default();
+        let mut message = question_post(1, "The original post");
+        let question = &mut message.question_form.as_mut().unwrap().questions[0];
+        question.kind = QuestionKind::Text;
+        question.options.clear();
+        let target = questions::Target {
+            id: message.message.id.clone(),
+            sequence: 1,
+        };
+        let channel = chat.active.as_ref().unwrap().id.clone();
+        let form = message.question_form.as_deref().unwrap();
+        chat.questions.edit(&channel, &target, form).insert(
+            form,
+            0,
+            &format!(
+                "{}Last typed line",
+                "Words near the start of the field.\n".repeat(12)
+            ),
+        );
+        chat.active.as_mut().unwrap().history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        chat.questions.focus = Some(QuestionFocus::Form(1));
+        chat.questions.interaction.focused = Some(questions::Control::Input(0));
+
+        for size in [
+            size(),
+            Size {
+                cols: 43,
+                rows: 16,
+                ..size()
+            },
+        ] {
+            paint_thread(&mut chat, size, &theme);
+            paint_plain_buttons(&mut chat, &theme);
+            let caret = &chat.surface().frame.cursor;
+            assert!(caret.visible);
+            assert!(
+                chat.paint
+                    .question_view(1)
+                    .unwrap()
+                    .area
+                    .contains(caret.x, caret.y)
+            );
+            assert!(chat_shows(&chat, "Last typed line"));
+        }
+    }
+
+    #[test]
+    fn stale_question_receipts_neither_restore_controls_nor_use_old_geometry() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let theme = Theme::default();
+        let message = question_post(1, "");
+        let open = message.question_form.as_deref().unwrap().clone();
+        chat.active.as_mut().unwrap().history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "Dismiss"));
+
+        let withdrawn = QuestionForm {
+            state: QuestionState::Withdrawn {
+                at_ms: 0,
+                reason: Some("No longer needed".into()),
+            },
+            revision: 2,
+            ..open.clone()
+        };
+        let entry = &mut chat.active.as_mut().unwrap().history.entries[0];
+        assert!(entry.replace_question(withdrawn.clone()));
+        assert!(!entry.replace_question(open));
+        assert!(
+            chat.paint
+                .question_view_current(1, &withdrawn, None, true)
+                .is_none()
+        );
+
+        chat.redraw();
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "No longer needed"));
+        assert!(!chat_shows(&chat, "Dismiss"));
+    }
+
+    fn settle_question(chat: &mut Chat, sent: Effect, state: QuestionState) {
+        use bkpr_protocol::channels::{ChannelResponse, QuestionReceipt};
+        let Effect::Submit(
+            JobKind::QuestionResolve {
+                channel,
+                target,
+                focus_epoch,
+            },
+            _,
+        ) = sent
+        else {
+            panic!("expected question submission");
+        };
+        let receipt = QuestionReceipt {
+            channel_id: channel.clone(),
+            message_id: target.id.clone(),
+            accepted: true,
+            state,
+            revision: chat.active.as_ref().unwrap().history.entries[0]
+                .message
+                .question_form
+                .as_ref()
+                .unwrap()
+                .revision
+                + 1,
+            author_departed: false,
+            wake_count: 1,
+        };
+        chat.complete_question(
+            channel,
+            target,
+            focus_epoch,
+            Ok(Completion::Response(ChannelResponse::QuestionResolved {
+                receipt,
+            })),
+        );
+    }
+
+    fn repeated_enter() -> bkpr_protocol::KeyEvent {
+        bkpr_protocol::KeyEvent {
+            action: bkpr_protocol::KeyAction::Repeat,
+            ..key("Enter")
+        }
+    }
+
+    #[test]
+    fn held_enter_cannot_send_the_composer_or_activate_reopened_controls() {
+        use crate::keyguide::{self, Action, ChatAction, Context};
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let theme = Theme::default();
+        let mut message = question_post(1, "");
+        message.question_form.as_mut().unwrap().questions[0].kind = QuestionKind::YesNo;
+        let history = &mut chat.active.as_mut().unwrap().history;
+        history.bytes = message.content_bytes();
+        history.entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        paint_thread(&mut chat, size(), &theme);
+        chat.paste("Separate draft", false);
+        chat.questions.focus = Some(QuestionFocus::Form(1));
+        chat.questions.interaction.focused = Some(questions::Control::Dismiss);
+
+        let dismiss = chat.key(&key("Enter"), false);
+        assert!(matches!(chat.key(&repeated_enter(), false), Effect::None));
+        settle_question(&mut chat, dismiss, QuestionState::Dismissed { at_ms: 0 });
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert_eq!(chat.context(), Context::ChatComposerResumed);
+        assert!(chat.surface().frame.cursor.visible);
+        assert!(!chat.supports(ChatAction::Back, false));
+        assert_eq!(
+            keyguide::lookup(chat.context(), &key("Escape")),
+            Some(Action::Chat(ChatAction::ResumeComposer))
+        );
+        for enter in [repeated_enter(), key("Enter")] {
+            assert!(matches!(chat.key(&enter, false), Effect::None));
+        }
+        assert_eq!(chat.current_draft().unwrap().input.value, "Separate draft");
+        assert!(chat_shows(&chat, "Answer anyway"));
+
+        chat.questions.focus = Some(QuestionFocus::Form(1));
+        chat.questions.interaction.focused = Some(questions::Control::Dismiss);
+        assert!(matches!(chat.key(&key("Enter"), false), Effect::None));
+        assert_eq!(
+            chat.questions.interaction.focused,
+            Some(questions::Control::AnswerAnyway)
+        );
+        for enter in [repeated_enter(), key("Enter")] {
+            assert!(matches!(chat.key(&enter, false), Effect::None));
+        }
+        paint_thread(&mut chat, size(), &theme);
+        assert!(!chat_shows(&chat, "Write something else"));
+
+        chat.question_enter_released();
+        assert!(matches!(chat.key(&key("Enter"), false), Effect::None));
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "Write something else"));
+        for enter in [repeated_enter(), key("Enter")] {
+            assert!(matches!(chat.key(&enter, false), Effect::None));
+        }
+        chat.question_enter_released();
+        let answer = chat.key(&key("Enter"), false);
+        settle_question(
+            &mut chat,
+            answer,
+            QuestionState::Answered {
+                answer_id: MessageId("saved-answer".into()),
+                at_ms: 0,
+                answers: QuestionAnswers::default(),
+            },
+        );
+        assert!(matches!(chat.key(&repeated_enter(), false), Effect::None));
+
+        chat.key(
+            &bkpr_protocol::KeyEvent {
+                text: "!".into(),
+                ..key("Digit1")
+            },
+            false,
+        );
+        assert_eq!(chat.context(), Context::Chat);
+        assert_eq!(chat.current_draft().unwrap().input.value, "Separate draft!");
+        assert!(matches!(
+            chat.key(&key("Enter"), false),
+            Effect::Submit(JobKind::Send(_), _)
+        ));
+    }
+
+    #[test]
+    fn remote_answer_keeps_keyboard_ownership_until_escape() {
+        use crate::keyguide::{self, Action, ChatAction, Context};
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let theme = Theme::default();
+        let message = question_post(1, "");
+        let open = message.question_form.as_deref().unwrap().clone();
+        chat.active.as_mut().unwrap().history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        paint_thread(&mut chat, size(), &theme);
+        chat.paste("Keep this draft", false);
+        chat.questions.focus = Some(QuestionFocus::Form(1));
+        chat.questions.interaction.focused = Some(questions::Control::Input(0));
+        chat.paste_question("An unfinished answer", false);
+
+        let entry = &mut chat.active.as_mut().unwrap().history.entries[0];
+        assert!(entry.replace_question(QuestionForm {
+            state: QuestionState::Answered {
+                answer_id: MessageId("answered-elsewhere".into()),
+                at_ms: 0,
+                answers: QuestionAnswers::default(),
+            },
+            revision: 2,
+            ..open
+        }));
+        for enter in [repeated_enter(), key("Enter")] {
+            assert!(matches!(chat.key(&enter, false), Effect::None));
+        }
+        chat.key(
+            &bkpr_protocol::KeyEvent {
+                text: "z".into(),
+                ..key("KeyZ")
+            },
+            false,
+        );
+        assert_eq!(chat.context(), Context::ChatQuestionReview);
+        assert_eq!(
+            keyguide::lookup(chat.context(), &key("Escape")),
+            Some(Action::Chat(ChatAction::Back))
+        );
+        assert_eq!(keyguide::lookup(chat.context(), &key("Enter")), None);
+        assert_eq!(chat.current_draft().unwrap().input.value, "Keep this draft");
+        chat.key(&key("Escape"), false);
+        paint_thread(&mut chat, size(), &theme);
+        assert!(chat.surface().frame.cursor.visible);
+        assert!(matches!(
+            chat.key(&key("Enter"), false),
+            Effect::Submit(JobKind::Send(_), _)
+        ));
+    }
+
+    #[test]
+    fn answer_links_replace_the_fallback_until_details_are_needed() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 2);
+        let theme = Theme::default();
+        let mut message = attachment_post(2, &[]).message;
+        let question = MessageId("post-1".into());
+        message.message.reply_to = Some(question.clone());
+        message.question_answer = Some(Box::new(AnsweredQuestion {
+            question,
+            question_sequence: 1,
+            asker: Participant {
+                id: ParticipantId("mira".into()),
+                kind: ParticipantKind::Agent,
+                display_name: "Mi\u{1b}\u{10eeee}ra".into(),
+            },
+            answers: QuestionAnswers::default(),
+        }));
+        message.text = "**Answer details**".into();
+        chat.active.as_mut().unwrap().history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, message)]);
+
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "You answered Mira"));
+        assert!(!chat_shows(&chat, "Answer details"));
+        assert_eq!(chat.paint.visible_answers().collect::<Vec<_>>(), [2]);
+
+        chat.active.as_mut().unwrap().history.entries[0].show_answer_details();
+        chat.redraw();
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "Question unavailable"));
+        assert!(chat_shows(&chat, "Answer details"));
+        assert_eq!(chat.paint.visible_answers().collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn oldest_question_button_does_not_replace_latest_or_depend_on_attention() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let theme = Theme::default();
+        let channel = chat.summary().unwrap().id.clone();
+        let active = chat.active.as_mut().unwrap();
+        active.history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, question_post(1, ""))]);
+        active.history.anchor = Some(Anchor {
+            sequence: 1,
+            line: 0,
+        });
+        chat.catalog.get_mut(&channel).unwrap().open_questions = Some(OpenQuestions {
+            count: 2,
+            oldest: MessageId("post-1".into()),
+            oldest_sequence: 1,
+            needs_attention: false,
+        });
+
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        let oldest = hit_rect(&chat, Hit::OldestQuestion).unwrap();
+        let latest = hit_rect(&chat, Hit::Latest).unwrap();
+        assert_ne!(oldest.y, latest.y);
+        assert_eq!(
+            chat.paint.hit(oldest.x, oldest.y),
+            Some(Hit::OldestQuestion)
+        );
+        assert_eq!(chat.paint.hit(latest.x, latest.y), Some(Hit::Latest));
+        assert!(chat_shows(&chat, "2 questions"));
+        assert!(!chat_shows(&chat, "?2 #desk"));
+
+        chat.catalog
+            .get_mut(&channel)
+            .unwrap()
+            .open_questions
+            .as_mut()
+            .unwrap()
+            .needs_attention = true;
+        chat.redraw();
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "?2 #desk"));
+
+        chat.catalog.get_mut(&channel).unwrap().role_thread =
+            Some(bkpr_protocol::roles::RoleThread {
+                role: bkpr_protocol::roles::WorkspaceRole::Coordinator,
+                archived: true,
+            });
+        chat.redraw();
+        paint_thread(&mut chat, size(), &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(hit_rect(&chat, Hit::OldestQuestion).is_none());
+        assert!(!chat.supports(crate::keyguide::ChatAction::OldestQuestion, false));
+        assert!(!chat_shows(&chat, "?2 #desk"));
+    }
+
+    #[test]
+    fn revealing_a_form_keeps_fitting_header_prose_and_first_control_at_the_tail() {
+        use bkpr_protocol::{HarnessModel, HarnessModelKind};
+
+        let mut earlier = attachment_post(1, &[]).message;
+        earlier.text = "Earlier message".into();
+        let mut message = question_post(2, "Use the fixture workspace.");
+        message.message.posted_at_ms = (8 * 60 + 17) * 60_000;
+        message.author_model = Some(Arc::new(HarnessModel {
+            kind: HarnessModelKind::LastUsed,
+            id: "fixture-model".into(),
+            provider: None,
+            label: Some("Fixture Model".into()),
+        }));
+        let mut entries = VecDeque::from([
+            Entry::new(CopyAction::Save, earlier),
+            Entry::new(CopyAction::Save, message),
+        ]);
+        let channel = ChannelId("fixture-channel".into());
+        let theme = Theme::default();
+        let state = questions::State::default();
+
+        for height in [6, 12] {
+            let history = Rect {
+                width: 64,
+                height,
+                ..Rect::default()
+            };
+            let mut paint = Paint {
+                history,
+                surface: UiSurface::new(history.size(size())),
+                ..Paint::default()
+            };
+            paint.queue_question_reveal(2);
+            let anchor = paint_history(
+                &mut paint,
+                &mut entries,
+                &[],
+                &mut chat_images::Cache::default(),
+                &mut Vec::new(),
+                &channel,
+                None,
+                &theme,
+                false,
+                Some((&state, true)),
+            );
+            assert_eq!(
+                anchor.map(|anchor| (anchor.sequence, anchor.line)),
+                Some((2, 0))
+            );
+            assert_eq!(
+                paint.initial_question_focus,
+                Some((2, questions::Control::Input(0)))
+            );
+            let viewport = paint.question_view(2).unwrap();
+            let form = entries[1].message.question_form.as_deref().unwrap();
+            let mut interaction = form::Interaction::default();
+            interaction.focused = Some(questions::Control::Input(0));
+            let cursor = questions::with_layout(form, None, viewport.area.width, true, |layout| {
+                layout.paint(
+                    &mut paint.surface.frame,
+                    viewport,
+                    &theme,
+                    &interaction,
+                    |_, _, _| false,
+                )
+            })
+            .unwrap();
+            assert!(viewport.area.contains(cursor.x, cursor.y));
+            if height == 6 {
+                assert_eq!(paint.start, paint.ranges[1].start);
+                assert_eq!(cursor.y, height - 1);
+            } else {
+                assert_eq!(paint.start, paint.tail);
+                assert!(paint.start < paint.ranges[1].start);
+            }
+            let text = (0..height)
+                .map(|y| rect_text(&paint.surface.frame, row(0, y, history.width)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("08:17"));
+            assert!(text.contains("@Mira · Fixture Model"));
+            assert!(text.contains("? Question"));
+            assert!(text.contains("Use the fixture workspace."));
+            assert!(text.contains("Where should it go?"));
+        }
+    }
+
+    #[test]
+    fn answer_link_keeps_fitting_context_or_shows_the_start_of_a_tall_answer() {
+        use bkpr_protocol::channels::QuestionAnswer;
+
+        let theme = Theme::default();
+        for tall in [false, true] {
+            let mut chat = Chat::default();
+            open_channel(&mut chat, 3);
+            let mut prose = "Original question context".to_owned();
+            if tall {
+                prose.push_str(&"\n\nMore original context".repeat(32));
+            }
+            let mut asked = question_post(1, &prose);
+            asked.message.posted_at_ms = (8 * 60 + 17) * 60_000;
+            let mut answered = attachment_post(3, &[]).message;
+            let answers = QuestionAnswers::from([(
+                "place".into(),
+                QuestionAnswer {
+                    text: Some("\n\nFirst saved answer line\nSecond saved answer line".into()),
+                    ..Default::default()
+                },
+            )]);
+            let form = asked.question_form.as_mut().unwrap();
+            if tall {
+                form.questions.insert(
+                    0,
+                    Question {
+                        id: "omitted".into(),
+                        ask: "An earlier optional prompt".repeat(20),
+                        optional: true,
+                        ..form.questions[0].clone()
+                    },
+                );
+            }
+            form.state = QuestionState::Answered {
+                answer_id: answered.message.id.clone(),
+                answers: answers.clone(),
+                at_ms: 0,
+            };
+            answered.message.reply_to = Some(asked.message.id.clone());
+            answered.question_answer = Some(Box::new(AnsweredQuestion {
+                question: asked.message.id.clone(),
+                question_sequence: 1,
+                asker: asked.message.author.clone(),
+                answers,
+            }));
+            let mut filler = attachment_post(2, &[]).message;
+            filler.text = "Between the form and the answer post\n\n".repeat(32);
+            chat.active.as_mut().unwrap().history.entries = [asked, filler, answered]
+                .map(|message| Entry::new(CopyAction::Save, message))
+                .into();
+
+            paint_thread(&mut chat, size(), &theme);
+            paint_plain_buttons(&mut chat, &theme);
+            assert!(chat_shows(&chat, "You answered Mira"));
+            assert!(!chat_shows(&chat, "First saved answer line"));
+            chat.paste("Unsent composer draft", false);
+            chat.key(&alt_key("KeyY"), false);
+            chat.key(&key("Enter"), false);
+
+            paint_thread(&mut chat, size(), &theme);
+            paint_plain_buttons(&mut chat, &theme);
+            assert!(chat_shows(&chat, "First saved answer line"));
+            assert!(chat_shows(&chat, "Second saved answer line"));
+            assert!(chat_shows(&chat, "Unsent composer draft"));
+            assert_eq!(chat.context(), crate::keyguide::Context::ChatQuestionReview);
+            assert_eq!(chat_shows(&chat, "08:17"), !tall);
+            assert_eq!(chat_shows(&chat, "@Mira"), !tall);
+            assert_eq!(chat_shows(&chat, "Original question context"), !tall);
+            assert!(!chat_shows(&chat, "An earlier optional prompt"));
+        }
+    }
+
+    #[test]
+    fn revealing_a_form_skips_long_post_prose_and_clips_at_the_bottom() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let theme = Theme::default();
+        let terminal = Size {
+            cols: 32,
+            rows: 8,
+            ..size()
+        };
+        let message = question_post(1, &"Additional context. ".repeat(100));
+        let active = chat.active.as_mut().unwrap();
+        active.history.entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        active.history.anchor = Some(Anchor {
+            sequence: 1,
+            line: 0,
+        });
+        chat.questions.focus = Some(QuestionFocus::Form(1));
+        chat.paint.queue_question_reveal(1);
+
+        paint_thread(&mut chat, terminal, &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        let view = chat.paint.question_view(1).unwrap();
+        assert!(view.area.y + view.area.height <= chat.paint.history.y + chat.paint.history.height);
+        assert!(chat.active.as_ref().unwrap().history.anchor.unwrap().line > 1);
+        let cursor = &chat.surface().frame.cursor;
+        assert!(cursor.visible && view.area.contains(cursor.x, cursor.y));
+        chat.questions.interaction.focused = Some(questions::Control::Dismiss);
+        chat.paint
+            .keep_question_control_visible(1, questions::Control::Dismiss);
+        chat.redraw();
+        paint_thread(&mut chat, terminal, &theme);
+        paint_plain_buttons(&mut chat, &theme);
+        assert!(chat_shows(&chat, "Dismiss"));
+    }
+
     struct AttachmentPaint {
         size: Size,
         host: bkpr_tui_framework::ColorProbe,
@@ -5007,6 +6172,7 @@ mod tests {
                 anchor,
                 &Theme::default(),
                 false,
+                None,
             );
             paint
         };
@@ -7087,6 +8253,10 @@ mod tests {
                 .complete(
                     &job,
                     Ok(Completion::History {
+                        cursor: ChannelCursor {
+                            channel_id: ChannelId("fixture-channel".into()),
+                            sequence: 2,
+                        },
                         entries,
                         older: false,
                         supports_attachment_spans: false,
@@ -7265,6 +8435,7 @@ mod tests {
                 }),
                 &Theme::default(),
                 graphics,
+                None,
             );
             let has = |wanted: fn(&Hit) -> bool| paint.hits.iter().any(|(_, hit)| wanted(hit));
             assert!(has(|hit| matches!(
@@ -7330,6 +8501,7 @@ mod tests {
             None,
             &Theme::default(),
             true,
+            None,
         );
         let controls = paint
             .hits
@@ -7393,6 +8565,7 @@ mod tests {
                 None,
                 &Theme::default(),
                 true,
+                None,
             );
             let slots = entries[0].layout.illustrations();
             assert_eq!(slots[0].rows.len(), rows, "{height} rows of history");
@@ -7474,6 +8647,7 @@ mod tests {
                 None,
                 &Theme::default(),
                 graphics,
+                None,
             );
             let run = paint
                 .hits
@@ -7768,6 +8942,7 @@ mod tests {
                     None,
                     &Theme::default(),
                     graphics,
+                    None,
                 );
                 assert_eq!(
                     paint
@@ -7936,6 +9111,7 @@ mod tests {
                 None,
                 &Theme::default(),
                 true,
+                None,
             );
             let placement = |key| {
                 chat.image_surfaces().find_map(|(_, _, frame)| {
@@ -8373,6 +9549,7 @@ mod tests {
             None,
             &Theme::default(),
             true,
+            None,
         );
         let prefix = 1 + entries[0].meta_rows();
         let blocks = entries[0].layout.illustrations();
@@ -8417,6 +9594,7 @@ mod tests {
             held,
             &Theme::default(),
             true,
+            None,
         );
         let blocks = entries[0].layout.illustrations();
         assert_eq!(blocks.len(), 2);
@@ -8561,6 +9739,7 @@ mod tests {
             None,
             &Theme::default(),
             true,
+            None,
         );
         let entry = &entries[0];
         let blocks = entry.layout.illustrations();
@@ -8612,6 +9791,7 @@ mod tests {
             None,
             &Theme::default(),
             true,
+            None,
         );
         assert!(
             !wanted

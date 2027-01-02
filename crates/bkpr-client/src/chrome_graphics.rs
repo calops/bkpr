@@ -408,13 +408,17 @@ impl ChromeGraphics {
     }
 
     /// Ready sources that can affect the dedicated chat control graphics layer.
-    pub(crate) fn chat_control_sources(&self) -> [Option<ImageKey>; 8] {
+    pub(crate) fn chat_control_sources(&self) -> [Option<ImageKey>; 10] {
         let Some([actions, fields]) = self.4.as_ref() else {
-            return [None; 8];
+            return [None; 10];
         };
         let ready = |style| self.0.decoration_key(style);
         let [idle, hover, pressed] = actions.styles().map(ready);
         let [field, field_hover, field_pressed] = fields.styles().map(ready);
+        let [recessed, recessed_focus] = self
+            .5
+            .as_ref()
+            .map_or([None; 2], |fields| fields.styles().map(ready));
         [
             self.1.as_ref().and_then(|styles| ready(styles[CHAT_CARD])),
             idle,
@@ -424,6 +428,8 @@ impl ChromeGraphics {
             field,
             field_hover,
             field_pressed,
+            recessed,
+            recessed_focus,
         ]
     }
 

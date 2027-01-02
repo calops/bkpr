@@ -8,7 +8,6 @@ use bkpr_tui_framework::{
     tree_guides::{FocusEdge, Prefix},
 };
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,19 +113,29 @@ pub(crate) struct ChatLine {
     pub channels: Vec<ChannelAttention>,
 }
 
-/// One channel with unread posts that need the user's attention.
+/// One channel with unread attention, open questions, or both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChannelAttention {
     pub name: String,
-    /// `None` when an older daemon reported attention without its count.
-    pub posts: Option<NonZeroU32>,
+    /// Zero when no unread post qualified, `None` for uncounted legacy attention.
+    pub posts: Option<u32>,
+    /// Unanswered forms counted for attention when posted.
+    pub questions: u32,
 }
 
 /// The posts that need attention across `channels`, unless one is uncounted.
 pub(crate) fn attention_posts(channels: &[ChannelAttention]) -> Option<u64> {
     channels
         .iter()
-        .map(|channel| channel.posts.map(|posts| u64::from(posts.get())))
+        .map(|channel| channel.posts.map(u64::from))
+        .sum()
+}
+
+/// Open forms that need attention, independent of unread posts.
+pub(crate) fn attention_questions(channels: &[ChannelAttention]) -> u64 {
+    channels
+        .iter()
+        .map(|channel| u64::from(channel.questions))
         .sum()
 }
 

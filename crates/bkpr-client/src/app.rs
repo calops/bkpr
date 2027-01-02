@@ -342,6 +342,7 @@ enum PointerCapture {
     Selection(Arc<PointerOrigin>),
     ChatSelection,
     ChatDivider,
+    ChatQuestion,
 }
 struct PressedPointer {
     origin: Arc<PointerOrigin>,
@@ -1818,8 +1819,12 @@ impl App {
         if matches!(context, Context::Application | Context::Zoomed) && self.chat_active() {
             if self.chat.picker_open() {
                 Context::ChatDropdown
-            } else if let attachment @ Context::ChatAttachment { .. } = self.chat.context() {
-                attachment
+            } else if let transcript @ (Context::ChatQuestion
+            | Context::ChatQuestionReview
+            | Context::ChatComposerResumed
+            | Context::ChatAttachment { .. }) = self.chat.context()
+            {
+                transcript
             } else if self.chat.slash_completing() {
                 Context::ChatSlash
             } else if self.chat.picker_available(self.options.read_only) {
@@ -6216,6 +6221,9 @@ impl App {
         size: Size,
         rects: &[(String, Rect)],
     ) -> Result<bool> {
+        if event.action == KeyAction::Release && event.key == "Enter" {
+            self.chat.question_enter_released();
+        }
         match event.action {
             KeyAction::Repeat if self.role_keys.contains(&event.key) => return Ok(false),
             KeyAction::Release if self.role_keys.remove(&event.key) => return Ok(false),
@@ -6964,6 +6972,30 @@ impl App {
                     self.pointer_capture = None;
                     self.update_resize_hover(size, chat_target.then_some(point));
                 }
+            }
+            return Ok(());
+        }
+        if matches!(self.pointer_capture, Some(PointerCapture::ChatQuestion)) && !wheel {
+            if event_button == MouseButton::Left
+                && matches!(action, MouseAction::Motion | MouseAction::Release)
+            {
+                self.last_button = button;
+                if action == MouseAction::Release {
+                    self.pointer_capture = None;
+                }
+                let local = self
+                    .chat_rect(size)
+                    .filter(|rect| {
+                        chat_target
+                            && !picker_target
+                            && self.chat.geometry() == *rect
+                            && rect.contains(mouse.x, mouse.y)
+                    })
+                    .map(|rect| (mouse.x - rect.x, mouse.y - rect.y));
+                let (_, effect) = self
+                    .chat
+                    .question_pointer(local, action, self.options.read_only);
+                self.chat_effect(effect);
             }
             return Ok(());
         }
@@ -7750,6 +7782,24 @@ impl App {
                 {
                     return Ok(());
                 }
+                if captured.is_none()
+                    && !picker_target
+                    && event_button == MouseButton::Left
+                    && action == MouseAction::Press
+                    && mouse.modifiers.is_empty()
+                {
+                    let local = Some((mouse.x - rect.x, mouse.y - rect.y));
+                    let (handled, effect) =
+                        self.chat
+                            .question_pointer(local, action, self.options.read_only);
+                    if handled {
+                        self.last_button = button;
+                        self.pointer_capture = Some(PointerCapture::ChatQuestion);
+                        self.cancel_paste_for_card_input();
+                        self.chat_effect(effect);
+                        return Ok(());
+                    }
+                }
                 if pick_image
                     && !picker_target
                     && let Some(key) = self.chat.hovered_widget()
@@ -7783,6 +7833,7 @@ impl App {
                         .chat
                         .begin_history_selection(rect, size, mouse.x, mouse.y)
                 {
+                    self.chat.blur_questions();
                     self.pointer_capture = Some(PointerCapture::ChatSelection);
                     return Ok(());
                 }
@@ -10857,6 +10908,10 @@ fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
     anyhow::ensure!(
         !chat.has_unknown_send(),
         "A channel post may have been committed without a receipt. Check channel history before resending."
+    );
+    anyhow::ensure!(
+        !chat.has_unknown_question(),
+        "A question response may have been committed without a receipt. Check the original question before sending again."
     );
     Ok(())
 }

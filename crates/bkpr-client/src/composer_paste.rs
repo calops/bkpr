@@ -264,6 +264,7 @@ impl App {
             && !self.clipboard_prompt_open()
             && self.chat_active()
             && !self.chat.card_focused()
+            && !self.chat.questions_focused()
     }
 
     pub(super) fn composer_paste_mode(&self) -> bool {
@@ -271,7 +272,9 @@ impl App {
     }
 
     pub(super) fn cancel_paste_for_card_input(&mut self) {
-        if self.composer_paste.is_some() && self.chat.card_focused() {
+        if self.composer_paste.is_some()
+            && (self.chat.card_focused() || self.chat.questions_focused())
+        {
             // Settle already accepted typing in this input turn; no subsequent
             // clipboard reply or spool result may change the draft.
             self.cancel_composer_paste(None);

@@ -17,14 +17,28 @@ pub struct Action<'a, Id> {
     pub label: &'a str,
     /// Semantic treatment of the button face.
     pub choice: Choice,
+    /// Current selection for a choice button; `None` for an ordinary action with no mark.
+    pub selected: Option<bool>,
     /// Whether the action can receive focus and activate.
     pub enabled: bool,
+}
+
+impl<'a, Id> Action<'a, Id> {
+    fn button(&self) -> Button<'a> {
+        match self.selected {
+            Some(selected) => Button::selectable(self.label, selected),
+            None => Button::new(self.label),
+        }
+    }
 }
 
 /// Semantic content of a scrollable form. The caller owns values and action policy.
 pub enum Row<'a, Id> {
     /// Wrapped static text with semantic ink.
     Text(&'a str, Role),
+    /// Record the current layout row as a scroll destination without adding a row.
+    /// Only the first anchor is retained.
+    Anchor,
     /// One blank row between groups.
     Gap,
     /// A radio or checkbox with a wrapped label and optional description.
@@ -205,6 +219,7 @@ pub struct Inline<'a, Id> {
     width: u16,
     height: usize,
     rim: bool,
+    anchor: Option<usize>,
     prose: Vec<Prose>,
     controls: Vec<Control<'a, Id>>,
 }
@@ -220,6 +235,7 @@ impl<'a, Id: Copy + Eq> Inline<'a, Id> {
             width,
             height: usize::from(rim),
             rim,
+            anchor: None,
             prose: Vec::new(),
             controls: Vec::new(),
         };
@@ -232,6 +248,9 @@ impl<'a, Id: Copy + Eq> Inline<'a, Id> {
             let start = layout.height;
             match row {
                 Row::Text(value, role) => layout.wrap(value, x, width, role),
+                Row::Anchor => {
+                    layout.anchor.get_or_insert(start);
+                }
                 Row::Gap => layout.height += 1,
                 Row::Choice {
                     id,
@@ -296,14 +315,14 @@ impl<'a, Id: Copy + Eq> Inline<'a, Id> {
                     let preferred = actions
                         .iter()
                         .fold(0u16, |sum, action| {
-                            sum.saturating_add(Button::new(action.label).width())
+                            sum.saturating_add(action.button().width())
                                 .saturating_add(1)
                         })
                         .saturating_sub(1);
                     let stacked = preferred > width;
                     let mut right = x + width - preferred.min(width);
                     for action in actions {
-                        let button = Button::new(action.label);
+                        let button = action.button();
                         let use_width = button.width().min(width);
                         layout.controls.push(Control {
                             id: action.id,
@@ -350,6 +369,11 @@ impl<'a, Id: Copy + Eq> Inline<'a, Id> {
     /// Unclipped row count, including the surrounding outline when it fits.
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// Form-local row of the first declared anchor, including any upper outline.
+    pub fn anchor_row(&self) -> Option<usize> {
+        self.anchor
     }
 
     /// Move to the next or previous enabled control in reading order, wrapping.
@@ -624,7 +648,11 @@ impl<'a, Id: Copy + Eq> Inline<'a, Id> {
                     if focused {
                         ink.underline = 1;
                     }
-                    button.paint(frame, rect, &ink, state, graphical);
+                    if *choice == Choice::Cancel {
+                        button.paint_with_ink(frame, rect, &ink, state, graphical);
+                    } else {
+                        button.paint(frame, rect, &ink, state, graphical);
+                    }
                 }
             }
         }
@@ -847,12 +875,14 @@ mod tests {
                 id: 2,
                 label: "Dismiss",
                 choice: Choice::Cancel,
+                selected: None,
                 enabled: true,
             },
             Action {
                 id: 3,
                 label: "Send answer",
                 choice: Choice::Affirm,
+                selected: None,
                 enabled: false,
             },
         ];
@@ -901,6 +931,91 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn button_selection_is_visible_without_ink_or_hit_geometry_changes() {
+        let theme = Theme::default();
+        let preferred = Button::selectable("Yes", false).width();
+        assert_eq!(Button::selectable("Yes", true).width(), preferred);
+        for width in [1, 2, 3, 4, 5, 24] {
+            let paint = |selected, graphical| {
+                let actions = [Action {
+                    id: 1,
+                    label: "Yes",
+                    choice: Choice::Cancel,
+                    selected: Some(selected),
+                    enabled: true,
+                }];
+                let layout = Inline::layout(width, [Row::Actions(&actions)]);
+                let viewport = view(width, layout.height() as u16, 0);
+                let mut frame = frame();
+                let mut interaction = Interaction::default();
+                let mut face = None;
+                layout.paint(&mut frame, viewport, &theme, &interaction, |rect, _, _| {
+                    face = Some(rect);
+                    graphical
+                });
+                let rect = face.unwrap();
+                if width >= preferred + 2 {
+                    assert_eq!(rect.width, preferred);
+                }
+                for x in viewport.area.x..viewport.area.x + width {
+                    let hit = Some((x, rect.y));
+                    let inside = rect.contains(x, rect.y);
+                    assert_eq!(
+                        interaction.pointer(
+                            &layout,
+                            viewport,
+                            hit,
+                            MouseButton::Left,
+                            MouseAction::Press
+                        ),
+                        inside.then_some(Pointer::Focus(1, None)),
+                    );
+                    assert_eq!(
+                        interaction.pointer(
+                            &layout,
+                            viewport,
+                            hit,
+                            MouseButton::Left,
+                            MouseAction::Release
+                        ),
+                        inside.then_some(Pointer::Activate(1)),
+                    );
+                }
+                (frame, rect)
+            };
+            let (plain, plain_rect) = paint(false, false);
+            for graphical in [false, true] {
+                let (unselected, empty_rect) = paint(false, graphical);
+                let (selected, full_rect) = paint(true, graphical);
+                assert_eq!(empty_rect, plain_rect);
+                assert_eq!(full_rect, plain_rect);
+
+                let cells = |rect: Rect| usize::from(rect.x)..usize::from(rect.x + rect.width);
+                let y = usize::from(full_rect.y);
+                let plain_mark = plain.rows[y].cells[cells(plain_rect)]
+                    .iter()
+                    .position(|cell| cell.text == "○")
+                    .unwrap();
+                let line = |frame: &Frame| {
+                    frame.rows[y].cells[cells(full_rect)]
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                };
+                assert_eq!(
+                    unselected.rows[y].cells[usize::from(full_rect.x) + plain_mark].text,
+                    "○"
+                );
+                let empty = line(&unselected);
+                assert_eq!(line(&selected), empty.replace('○', "●"));
+                if width >= preferred + 2 {
+                    assert!(empty.contains("○ Yes"));
+                }
+            }
+        }
     }
 
     #[test]
